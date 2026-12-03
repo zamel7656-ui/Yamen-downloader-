@@ -1,20 +1,81 @@
 // yamen-stats — Cloudflare Worker counter for YZ Player (free tier).
 //
 // Bindings (dashboard): KV namespace bound as STATS_KV.
-// Env var (dashboard, encrypted): STATS_KEY — secret for /stats.
+// Env var (dashboard, encrypted): STATS_KEY — secret for /stats and
+// /activations.
 //
 //   POST /ping  {app, v, platform, event: "install"|"open", id}
 //     - country comes from request.cf.country (Cloudflare, from the
 //       request IP — no GPS, no personal data, no serial, no name).
 //     - an install is counted once per id; an open once per id per day.
 //     - keys: day:<YYYY-MM-DD>:<event>:<CC> and tot:<event>:<CC>.
+//   POST /ping  {app, v, platform, event: "activate", serial_hash,
+//                device_id, mac, result, timestamp}
+//     - activation-attempt report from the player. serial_hash only —
+//       the raw serial is NEVER stored or sent. One KV write per
+//       report: appended to the per-day queue key act:<YYYY-MM-DD>
+//       (capped at 500 entries, oldest dropped).
 //   GET /stats?key=STATS_KEY
 //     - {totals, by_country, by_day} for the admin panel.
+//   GET /activations?key=STATS_KEY
+//     - {ok, activations:[...]} flat list, newest first (see README).
+//   POST /activations/ack  {key: STATS_KEY, ids: [...]}
+//     - removes the listed reports from the queue; {ok, acked: N}.
+//   POST /parental  {serial_hash, rules}
+//     - saves parental rules for one serial (keyed by its SHA-256 hash).
+//       One KV write per save. See README for the rules schema.
+//   GET /parental?hash=<serial_hash>
+//     - {ok, rules} — rules is null when no rules were ever saved.
+//       No STATS_KEY needed: the hash IS the capability (only someone
+//       who knows the serial can compute it).
+//   POST /ping  {app, v, platform, event: "pin_reset_request",
+//                serial_hash, device_id, mac, timestamp}
+//     - PIN-reset request from the player (app-lock PIN forgotten).
+//       Stored in the same per-day act: queue as an activation attempt,
+//       with event:"pin_reset_request" preserved so the panel can branch
+//       on it (never counts toward failures, never bans). serial_hash
+//       may be "" (admin-activated device, no typed serial).
+//   POST /ping  {app, v, platform, event: "heartbeat", serial_hash,
+//                device_id, mac, state, tier, version, timestamp, ...}
+//     - Player pulse: stored as last_seen per (serial_hash, device_id)
+//       under hb:<serial_hash>:<device_id>. The panel reads them via
+//       GET /heartbeats. A beat is telemetry, never proof.
+//   GET /heartbeats?key=STATS_KEY
+//     - {ok, heartbeats:[...]} all last-seen records, newest first.
+//   POST /sync  {key: STATS_KEY, name, version, content}
+//     - Live channel: the panel pushes a license file's content +
+//       a monotonically increasing version after every successful
+//       GitHub publish. Stored as lic:<name>. The worker NEVER
+//       verifies signatures — the signature lives inside the content
+//       and the player verifies it. A version <= the stored version
+//       is rejected (400 "stale version") so an old signed file
+//       replayed cannot overwrite a newer one.
+//   GET /sync
+//     - {ok, versions:{<name>: <version>, ...}} version vector, tiny.
+//       Public, no-store. The player polls this every 15 s.
+//   GET /sync/<name>
+//     - {ok, name, version, updated_at, content} or 404. Public,
+//       no-store.
 //
 // Limits (free tier): 100k Worker requests/day, 100k KV reads/day,
-// 1k KV writes/day. One ping = 1 read + up to 3 writes, so the free
-// tier covers roughly 300 devices pinging daily. Past that, move the
-// counters to D1 (100k writes/day free) or a paid KV plan.
+// 1k KV writes/day, 1k KV lists/day, 1k KV deletes/day. A KV list()
+// is metered separately from reads — that is why GET /sync reads one
+// key instead of listing.
+// Exact per-call costs:
+//   POST /ping install/open, counted: 3 reads + 3 writes; a repeat
+//     (dedupe hit) is 1 read, 0 writes. POST /ping activate or
+//     pin_reset_request: 1 read + 1 write. POST /ping heartbeat:
+//     1 write. GET /sync: 1 read, 0 lists. GET /sync/<name>: 1 read.
+//     POST /sync: 2 reads + 2 writes. GET /activations: up to 30
+//     reads. GET /heartbeats: 1 list + 1 read per device.
+//     GET /stats: ~15 lists + reads — the panel does not call it yet;
+//     never add an auto-refresh without reworking it.
+//     POST /activations/ack: 1 list + reads/writes for affected days.
+// The binding constraint is KV WRITES: a heartbeat every 5 min is
+// 288 writes/day/device, so the free tier covers ~3 devices on
+// heartbeats alone (install/open counters alone would cover ~300
+// devices/day). Past that, lengthen the beat interval (player-side)
+// or move the counters to D1 (100k writes/day free) or a paid plan.
 
 function json(data, status) {
   return new Response(JSON.stringify(data), {
@@ -41,9 +102,411 @@ function totKey(event, cc) {
   return "tot:" + event + ":" + cc;
 }
 
+function actDayKey(dateStr) {
+  return "act:" + dateStr;
+}
+
+var ACT_DAY_CAP = 500;
+var HEX64 = /^[0-9a-fA-F]{64}$/;
+var ISO_PREFIX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
+
+function countryOf(request) {
+  var cc = (request.cf && request.cf.country) || "XX";
+  return String(cc).toUpperCase().slice(0, 2);
+}
+
+function newReportId() {
+  try {
+    if (typeof crypto !== "undefined" && crypto.randomUUID) {
+      return crypto.randomUUID();
+    }
+  } catch (e) {}
+  return (
+    Date.now().toString(36) +
+    "-" +
+    Math.floor(Math.random() * 0xffffffff).toString(16)
+  );
+}
+
 async function bump(kv, key) {
   var cur = parseInt((await kv.get(key)) || "0", 10) || 0;
   await kv.put(key, String(cur + 1));
+}
+
+function validateActivate(body) {
+  if (
+    typeof body.serial_hash !== "string" ||
+    !HEX64.test(body.serial_hash)
+  ) {
+    return "bad serial_hash";
+  }
+  if (
+    typeof body.device_id !== "string" ||
+    !body.device_id ||
+    body.device_id.length > 128
+  ) {
+    return "bad device_id";
+  }
+  if (typeof body.mac !== "string" || body.mac.length > 64) {
+    return "bad mac";
+  }
+  if (
+    typeof body.result !== "string" ||
+    !body.result ||
+    body.result.length > 64
+  ) {
+    return "bad result";
+  }
+  if (
+    typeof body.timestamp !== "string" ||
+    !ISO_PREFIX.test(body.timestamp) ||
+    isNaN(Date.parse(body.timestamp))
+  ) {
+    return "bad timestamp";
+  }
+  return null;
+}
+
+async function handleActivate(body, request, env) {
+  var err = validateActivate(body);
+  if (err) {
+    return json({ ok: false, error: err }, 400);
+  }
+  var report = {
+    id: newReportId(),
+    serial_hash: body.serial_hash,
+    device_id: body.device_id,
+    mac: body.mac,
+    result: body.result,
+    timestamp: body.timestamp,
+    received_at: new Date().toISOString(),
+    country: countryOf(request),
+  };
+  await appendActReport(env.STATS_KV, request, report);
+  return json({ ok: true, queued: true, id: report.id });
+}
+
+async function appendActReport(kv, request, report) {
+  var day = todayUTC();
+  var key = actDayKey(day);
+  var list = [];
+  try {
+    list = JSON.parse((await kv.get(key)) || "[]");
+  } catch (e) {
+    list = [];
+  }
+  if (!Array.isArray(list)) list = [];
+  list.push(report);
+  if (list.length > ACT_DAY_CAP) {
+    list = list.slice(list.length - ACT_DAY_CAP);
+  }
+  await kv.put(key, JSON.stringify(list));
+  return report.id;
+}
+
+function validatePinReset(body) {
+  if (
+    typeof body.serial_hash !== "string" ||
+    (body.serial_hash !== "" && !HEX64.test(body.serial_hash))
+  ) {
+    return "bad serial_hash";
+  }
+  if (
+    typeof body.device_id !== "string" ||
+    !body.device_id ||
+    body.device_id.length > 128
+  ) {
+    return "bad device_id";
+  }
+  if (
+    body.mac !== undefined &&
+    (typeof body.mac !== "string" || body.mac.length > 64)
+  ) {
+    return "bad mac";
+  }
+  if (
+    typeof body.timestamp !== "string" ||
+    !ISO_PREFIX.test(body.timestamp) ||
+    isNaN(Date.parse(body.timestamp))
+  ) {
+    return "bad timestamp";
+  }
+  return null;
+}
+
+async function handlePinReset(body, request, env) {
+  var err = validatePinReset(body);
+  if (err) {
+    return json({ ok: false, error: err }, 400);
+  }
+  var report = {
+    id: newReportId(),
+    event: "pin_reset_request",
+    serial_hash: body.serial_hash,
+    device_id: body.device_id,
+    mac: typeof body.mac === "string" ? body.mac : "",
+    result: "requested",
+    timestamp: body.timestamp,
+    received_at: new Date().toISOString(),
+    country: countryOf(request),
+  };
+  await appendActReport(env.STATS_KV, request, report);
+  return json({ ok: true, queued: true, id: report.id });
+}
+
+var HB_OPT_FIELDS = ["state", "tier", "version", "platform"];
+
+function validateHeartbeat(body) {
+  if (
+    typeof body.serial_hash !== "string" ||
+    (body.serial_hash !== "" && !HEX64.test(body.serial_hash))
+  ) {
+    return "bad serial_hash";
+  }
+  if (
+    typeof body.device_id !== "string" ||
+    !body.device_id ||
+    body.device_id.length > 128
+  ) {
+    return "bad device_id";
+  }
+  if (
+    typeof body.timestamp !== "string" ||
+    !ISO_PREFIX.test(body.timestamp) ||
+    isNaN(Date.parse(body.timestamp))
+  ) {
+    return "bad timestamp";
+  }
+  for (var i = 0; i < HB_OPT_FIELDS.length; i++) {
+    var f = HB_OPT_FIELDS[i];
+    if (
+      body[f] !== undefined &&
+      (typeof body[f] !== "string" || body[f].length > 64)
+    ) {
+      return "bad " + f;
+    }
+  }
+  return null;
+}
+
+function heartbeatKey(serialHash, deviceId) {
+  return "hb:" + serialHash + ":" + deviceId;
+}
+
+async function handleHeartbeat(body, request, env) {
+  var err = validateHeartbeat(body);
+  if (err) {
+    return json({ ok: false, error: err }, 400);
+  }
+  var rec = {
+    serial_hash: body.serial_hash,
+    device_id: body.device_id,
+    last_seen: body.timestamp,
+    received_at: new Date().toISOString(),
+    country: countryOf(request),
+  };
+  for (var i = 0; i < HB_OPT_FIELDS.length; i++) {
+    var f = HB_OPT_FIELDS[i];
+    if (typeof body[f] === "string") rec[f] = body[f];
+  }
+  // The player sends its app version as "v", not "version" — map
+  // it so the panel's devices list can show the version.
+  if (typeof body.v === "string" && body.v.length <= 64) {
+    rec.version = body.v;
+  }
+  // One KV write per beat. Telemetry only — never proof of entitlement.
+  await env.STATS_KV.put(
+    heartbeatKey(body.serial_hash, body.device_id),
+    JSON.stringify(rec)
+  );
+  return json({ ok: true });
+}
+
+async function handleHeartbeats(request, env) {
+  if (!authorized(request, env)) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  var kv = env.STATS_KV;
+  var keys = await listAll(kv, "hb:");
+  var all = [];
+  for (var i = 0; i < keys.length; i++) {
+    var raw = await kv.get(keys[i].name);
+    if (!raw) continue;
+    var rec;
+    try {
+      rec = JSON.parse(raw);
+    } catch (e) {
+      continue;
+    }
+    if (!rec || typeof rec !== "object") continue;
+    all.push(rec);
+  }
+  all.sort(function (a, b) {
+    var ra = a.last_seen || "";
+    var rb = b.last_seen || "";
+    if (ra < rb) return 1;
+    if (ra > rb) return -1;
+    return 0;
+  });
+  return json({ ok: true, heartbeats: all });
+}
+
+// --- /sync live channel -----------------------------------------------------
+// The panel pushes a license file's content + a monotonic version after
+// every successful GitHub publish; the player polls GET /sync (version
+// vector) and pulls changed files via GET /sync/<name>. GitHub stays the
+// source of truth; the worker never verifies signatures — the signature
+// lives inside the content and the player verifies it.
+var SYNC_NAME = /^[a-z0-9][a-z0-9_-]*\.json$/i;
+var SYNC_MAX_CONTENT_CHARS = 1000000;
+
+function syncKey(name) {
+  return "lic:" + name.toLowerCase();
+}
+
+// The version vector lives in ONE key ("lic:__versions" → {name:
+// version}), updated on every push. GET /sync reads that single key
+// (1 KV read, 0 lists): the player polls it every 15 s, and a
+// list() per poll would burn the free tier's 1,000 lists/day with a
+// single device. Pushes are rare, so the extra read+write per push
+// costs nothing. The vector value is a plain map, so a list-based
+// reader would skip it (no .name field).
+var SYNC_VECTOR_KEY = "lic:__versions";
+
+function syncAuthorized(request, env, body) {
+  if (!env.STATS_KEY) return false;
+  if (body && typeof body.key === "string" && body.key === env.STATS_KEY) {
+    return true;
+  }
+  var url = new URL(request.url);
+  if (url.searchParams.get("key") === env.STATS_KEY) return true;
+  try {
+    if (request.headers.get("X-STATS-KEY") === env.STATS_KEY) return true;
+  } catch (e) {}
+  return false;
+}
+
+async function handleSyncPush(request, env) {
+  var body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return json({ ok: false, error: "bad json" }, 400);
+  }
+  if (!syncAuthorized(request, env, body)) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  if (typeof body.name !== "string" || !SYNC_NAME.test(body.name)) {
+    return json({ ok: false, error: "bad name" }, 400);
+  }
+  if (
+    typeof body.version !== "number" ||
+    !Number.isInteger(body.version) ||
+    body.version < 1
+  ) {
+    return json({ ok: false, error: "bad version" }, 400);
+  }
+  if (
+    !body.content ||
+    typeof body.content !== "object" ||
+    Array.isArray(body.content)
+  ) {
+    return json({ ok: false, error: "bad content" }, 400);
+  }
+  var contentStr = JSON.stringify(body.content);
+  if (contentStr.length > SYNC_MAX_CONTENT_CHARS) {
+    return json({ ok: false, error: "content too large" }, 400);
+  }
+  var kv = env.STATS_KV;
+  var key = syncKey(body.name);
+  var raw = await kv.get(key);
+  if (raw) {
+    var stored;
+    try {
+      stored = JSON.parse(raw);
+    } catch (e) {
+      stored = null;
+    }
+    if (
+      stored &&
+      typeof stored.version === "number" &&
+      body.version <= stored.version
+    ) {
+      return json({ ok: false, error: "stale version" }, 400);
+    }
+  }
+  var name = body.name.toLowerCase();
+  await kv.put(
+    key,
+    JSON.stringify({
+      name: name,
+      version: body.version,
+      updated_at: new Date().toISOString(),
+      content: body.content,
+    })
+  );
+  // Keep the single-key version vector in step with the file. A
+  // throw here surfaces as a 500 via the outer catch, so a push
+  // never reports success while the vector still points at the old
+  // version.
+  var vector = {};
+  try {
+    vector = JSON.parse((await kv.get(SYNC_VECTOR_KEY)) || "{}");
+  } catch (e) {
+    vector = {};
+  }
+  if (!vector || typeof vector !== "object" || Array.isArray(vector)) {
+    vector = {};
+  }
+  vector[name] = body.version;
+  await kv.put(SYNC_VECTOR_KEY, JSON.stringify(vector));
+  return json({ ok: true, name: name, version: body.version });
+}
+
+async function handleSyncVector(request, env) {
+  var kv = env.STATS_KV;
+  var versions = {};
+  var raw = await kv.get(SYNC_VECTOR_KEY);
+  if (raw) {
+    try {
+      var vector = JSON.parse(raw);
+      if (vector && typeof vector === "object" && !Array.isArray(vector)) {
+        Object.keys(vector).forEach(function (n) {
+          var v = vector[n];
+          if (typeof v === "number" && isFinite(v)) versions[n] = v;
+        });
+      }
+    } catch (e) {
+      versions = {};
+    }
+  }
+  return json({ ok: true, versions: versions });
+}
+
+async function handleSyncFile(request, env, name) {
+  if (!SYNC_NAME.test(name)) {
+    return json({ ok: false, error: "bad name" }, 400);
+  }
+  var raw = await env.STATS_KV.get(syncKey(name));
+  if (!raw) {
+    return json({ ok: false, error: "not found" }, 404);
+  }
+  var stored;
+  try {
+    stored = JSON.parse(raw);
+  } catch (e) {
+    return json({ ok: false, error: "not found" }, 404);
+  }
+  if (!stored || typeof stored !== "object" || !stored.content) {
+    return json({ ok: false, error: "not found" }, 404);
+  }
+  return json({
+    ok: true,
+    name: stored.name,
+    version: stored.version,
+    updated_at: stored.updated_at,
+    content: stored.content,
+  });
 }
 
 async function handlePing(request, env) {
@@ -54,6 +517,15 @@ async function handlePing(request, env) {
     return json({ ok: false, error: "bad json" }, 400);
   }
   var event = body && body.event;
+  if (event === "activate") {
+    return await handleActivate(body, request, env);
+  }
+  if (event === "pin_reset_request") {
+    return await handlePinReset(body, request, env);
+  }
+  if (event === "heartbeat") {
+    return await handleHeartbeat(body, request, env);
+  }
   var id = body && body.id;
   if (event !== "install" && event !== "open") {
     return json({ ok: false, error: "bad event" }, 400);
@@ -61,8 +533,7 @@ async function handlePing(request, env) {
   if (typeof id !== "string" || !id || id.length > 64) {
     return json({ ok: false, error: "bad id" }, 400);
   }
-  var cc = (request.cf && request.cf.country) || "XX";
-  cc = String(cc).toUpperCase().slice(0, 2);
+  var cc = countryOf(request);
   var kv = env.STATS_KV;
   var day = todayUTC();
   // De-dupe: install once per id, open once per id per day.
@@ -92,10 +563,21 @@ async function listAll(kv, prefix) {
   return out;
 }
 
-async function handleStats(request, env) {
+function authorized(request, env) {
+  // The panel (YZ Control v1.0.16) sends STATS_KEY as the
+  // X-STATS-KEY header, NOT as ?key= — accept both, or the
+  // panel's /activations and /heartbeats reads 401.
+  if (!env.STATS_KEY) return false;
   var url = new URL(request.url);
-  var key = url.searchParams.get("key") || "";
-  if (!env.STATS_KEY || key !== env.STATS_KEY) {
+  if (url.searchParams.get("key") === env.STATS_KEY) return true;
+  try {
+    if (request.headers.get("X-STATS-KEY") === env.STATS_KEY) return true;
+  } catch (e) {}
+  return false;
+}
+
+async function handleStats(request, env) {
+  if (!authorized(request, env)) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
   var kv = env.STATS_KV;
@@ -146,6 +628,198 @@ async function handleStats(request, env) {
   return json({ ok: true, totals: totals, by_country: countries, by_day: byDay });
 }
 
+async function handleActivations(request, env) {
+  if (!authorized(request, env)) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  var kv = env.STATS_KV;
+  // Most recent 30 days only — older days accumulate in KV but are no
+  // longer scanned on every read.
+  var all = [];
+  var now = new Date();
+  for (var d = 0; d < 30; d++) {
+    var dt = new Date(now.getTime() - d * 86400000);
+    var name = actDayKey(dt.toISOString().slice(0, 10));
+    var raw = await kv.get(name);
+    if (!raw) continue;
+    var list;
+    try {
+      list = JSON.parse(raw);
+    } catch (e) {
+      continue;
+    }
+    if (!Array.isArray(list)) continue;
+    for (var j = 0; j < list.length; j++) {
+      all.push(list[j]);
+    }
+  }
+  // Newest first by received_at (fallback: timestamp). Reverse first so
+  // reports sharing the same received_at millisecond still come out
+  // newest-first (stable sort keeps the reversed insertion order).
+  all.reverse();
+  all.sort(function (a, b) {
+    var ra = a.received_at || a.timestamp || "";
+    var rb = b.received_at || b.timestamp || "";
+    if (ra < rb) return 1;
+    if (ra > rb) return -1;
+    return 0;
+  });
+  return json({ ok: true, activations: all });
+}
+
+// --- Parental rules ----------------------------------------------------------
+// Keyed by serial_hash (SHA-256 of the serial). The serial itself is the
+// authentication: whoever knows the serial can compute its hash, exactly
+// like activation. The worker cannot verify the serial itself, it only
+// sees the hash — no additional auth is possible on the worker without
+// the panel's signing key. A leaked serial lets its holder change the
+// rules, same as activation itself.
+var PARENTAL_FIELDS = ["kids_locked", "daily_limit_minutes", "blocked_sections"];
+
+function parentalKey(hash) {
+  return "parental:" + hash;
+}
+
+function validateParentalRules(rules) {
+  if (!rules || typeof rules !== "object" || Array.isArray(rules)) {
+    return "bad rules";
+  }
+  for (var k in rules) {
+    if (PARENTAL_FIELDS.indexOf(k) === -1) {
+      return "unknown rule field";
+    }
+  }
+  if ("kids_locked" in rules && typeof rules.kids_locked !== "boolean") {
+    return "bad kids_locked";
+  }
+  if ("daily_limit_minutes" in rules) {
+    var m = rules.daily_limit_minutes;
+    if (m !== null && (!Number.isInteger(m) || m < 0 || m > 1440)) {
+      return "bad daily_limit_minutes";
+    }
+  }
+  if ("blocked_sections" in rules) {
+    var s = rules.blocked_sections;
+    if (!Array.isArray(s) || s.length > 20) {
+      return "bad blocked_sections";
+    }
+    for (var i = 0; i < s.length; i++) {
+      if (typeof s[i] !== "string" || s[i].length > 64) {
+        return "bad blocked_sections";
+      }
+    }
+  }
+  return null;
+}
+
+async function handleParentalSave(request, env) {
+  var body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return json({ ok: false, error: "bad json" }, 400);
+  }
+  if (
+    typeof body.serial_hash !== "string" ||
+    !HEX64.test(body.serial_hash)
+  ) {
+    return json({ ok: false, error: "bad serial_hash" }, 400);
+  }
+  var err = validateParentalRules(body.rules);
+  if (err) {
+    return json({ ok: false, error: err }, 400);
+  }
+  // One KV write per save. Stores exactly the validated fields sent.
+  await env.STATS_KV.put(
+    parentalKey(body.serial_hash),
+    JSON.stringify({ rules: body.rules, updated_at: new Date().toISOString() })
+  );
+  return json({ ok: true });
+}
+
+async function handleParentalRead(request, env) {
+  var url = new URL(request.url);
+  var hash = url.searchParams.get("hash") || "";
+  if (!HEX64.test(hash)) {
+    return json({ ok: false, error: "bad serial_hash" }, 400);
+  }
+  var raw = await env.STATS_KV.get(parentalKey(hash));
+  if (!raw) {
+    return json({ ok: true, rules: null });
+  }
+  var stored;
+  try {
+    stored = JSON.parse(raw);
+  } catch (e) {
+    return json({ ok: true, rules: null });
+  }
+  if (
+    !stored ||
+    typeof stored !== "object" ||
+    !stored.rules ||
+    typeof stored.rules !== "object"
+  ) {
+    return json({ ok: true, rules: null });
+  }
+  return json({ ok: true, rules: stored.rules });
+}
+
+async function handleActivationsAck(request, env) {
+  var body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return json({ ok: false, error: "bad json" }, 400);
+  }
+  if (!env.STATS_KEY) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  var keyOk = body.key === env.STATS_KEY;
+  if (!keyOk) {
+    try {
+      keyOk = request.headers.get("X-STATS-KEY") === env.STATS_KEY;
+    } catch (e) {}
+  }
+  if (!keyOk) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  if (!Array.isArray(body.ids)) {
+    return json({ ok: false, error: "bad ids" }, 400);
+  }
+  var want = {};
+  for (var i = 0; i < body.ids.length; i++) {
+    if (typeof body.ids[i] === "string") want[body.ids[i]] = true;
+  }
+  var kv = env.STATS_KV;
+  var keys = await listAll(kv, "act:");
+  var acked = 0;
+  for (var k = 0; k < keys.length; k++) {
+    var name = keys[k].name;
+    var raw = await kv.get(name);
+    if (!raw) continue;
+    var list;
+    try {
+      list = JSON.parse(raw);
+    } catch (e) {
+      continue;
+    }
+    if (!Array.isArray(list)) continue;
+    var kept = [];
+    for (var j = 0; j < list.length; j++) {
+      if (list[j] && want[list[j].id]) {
+        acked++;
+      } else {
+        kept.push(list[j]);
+      }
+    }
+    if (kept.length !== list.length) {
+      // One write per affected day key only.
+      await kv.put(name, JSON.stringify(kept));
+    }
+  }
+  return json({ ok: true, acked: acked });
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -162,6 +836,37 @@ export default {
       }
       if (url.pathname === "/stats" && request.method === "GET") {
         return await handleStats(request, env);
+      }
+      if (url.pathname === "/activations" && request.method === "GET") {
+        return await handleActivations(request, env);
+      }
+      if (url.pathname === "/heartbeats" && request.method === "GET") {
+        return await handleHeartbeats(request, env);
+      }
+      if (url.pathname === "/sync" && request.method === "POST") {
+        return await handleSyncPush(request, env);
+      }
+      if (url.pathname === "/sync" && request.method === "GET") {
+        return await handleSyncVector(request, env);
+      }
+      if (
+        url.pathname.startsWith("/sync/") &&
+        request.method === "GET"
+      ) {
+        return await handleSyncFile(
+          request,
+          env,
+          decodeURIComponent(url.pathname.slice("/sync/".length))
+        );
+      }
+      if (url.pathname === "/activations/ack" && request.method === "POST") {
+        return await handleActivationsAck(request, env);
+      }
+      if (url.pathname === "/parental" && request.method === "POST") {
+        return await handleParentalSave(request, env);
+      }
+      if (url.pathname === "/parental" && request.method === "GET") {
+        return await handleParentalRead(request, env);
       }
       return json({ ok: false, error: "not found" }, 404);
     } catch (e) {
