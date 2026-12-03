@@ -5,8 +5,3 @@ compatibility_date = "2026-11-29"
 [[kv_namespaces]]
 binding = "STATS_KV"
 id = "f4330b5f00e24aae98508ee768ac3130"
-
-
-
-
-
