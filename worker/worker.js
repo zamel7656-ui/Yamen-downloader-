@@ -8,6 +8,12 @@
 // worker, the owner's panel auto-approves and relays the code
 // ENCRYPTED (sealed box to the distributor's public key) — the
 // plaintext code never sits on the worker or GitHub.
+// §13 (v1.0.21): hb records also store current_title, last_error (+
+// last_error_at), activation_attempts (+ activation_attempt_result) —
+// "everything in the player shows in the panel". last_error and
+// activation_attempts accept a flat form (string / number) or an
+// object form ({message, at} / {count, last_result}); both are
+// normalised to the same flat stored fields.
 //
 // Bindings (dashboard): KV namespace bound as STATS_KV.
 // Env var (dashboard, encrypted): STATS_KEY — secret for /stats and
@@ -57,6 +63,9 @@
 //       capped at 64 chars, numbers must be finite, booleans as-is;
 //       null/absent fields are simply not stored (old records stay
 //       thin until the next real beat).
+//     - §13 (2026-12-07): also current_title, last_error (+ last_error_at),
+//       activation_attempts (+ activation_attempt_result). One KV write
+//       per beat — the new fields ride the same record, no extra writes.
 //   GET /heartbeats?key=STATS_KEY
 //     - {ok, heartbeats:[...]} all last-seen records, newest first.
 //   POST /ping  {app, v, platform, event: "generate_request",
@@ -476,9 +485,44 @@ async function handleGenerateRead(request, env, requestId) {
   });
 }
 
-var HB_OPT_FIELDS = ["state", "tier", "version", "platform", "device_name", "mac", "play_kind", "lock_state", "trigger", "offline_since"];
+var HB_OPT_FIELDS = ["state", "tier", "version", "platform", "device_name", "mac", "play_kind", "lock_state", "trigger", "offline_since", "current_title", "last_error_at", "activation_attempt_result"];
 var HB_BOOL_FIELDS = ["playing", "update_available", "maintenance_active"];
 var HB_NUM_FIELDS = ["profile_slot", "uptime_s", "days_left"];
+
+// §13 (2026-12-07): last_error and activation_attempts accept a flat
+// form (string / number) or an object form ({message, at} /
+// {count, last_result}); both normalise to the same flat stored
+// fields (last_error, last_error_at / activation_attempts,
+// activation_attempt_result). They are validated and stored
+// explicitly, outside the generic loops above.
+function validateS13Field(body, name, flat, objKeys) {
+  var v = body[name];
+  if (v === undefined || v === null) return null;
+  if (flat === "string" && typeof v === "string" && v.length <= 64) {
+    return null;
+  }
+  if (flat === "number" && typeof v === "number" && isFinite(v)) {
+    return null;
+  }
+  if (typeof v === "object" && !Array.isArray(v)) {
+    var main = v[objKeys[0]];
+    var extra = v[objKeys[1]];
+    if (flat === "string") {
+      if (typeof main !== "string" || main.length > 64) return "bad " + name;
+    } else {
+      if (typeof main !== "number" || !isFinite(main)) return "bad " + name;
+    }
+    if (
+      extra !== undefined &&
+      extra !== null &&
+      (typeof extra !== "string" || extra.length > 64)
+    ) {
+      return "bad " + name;
+    }
+    return null;
+  }
+  return "bad " + name;
+}
 
 function validateHeartbeat(body) {
   if (
@@ -535,6 +579,17 @@ function validateHeartbeat(body) {
       return "bad " + nf;
     }
   }
+  // §13 fields: flat form or object form (see validateS13Field).
+  var s13err = validateS13Field(body, "last_error", "string", [
+    "message",
+    "at",
+  ]);
+  if (s13err) return s13err;
+  s13err = validateS13Field(body, "activation_attempts", "number", [
+    "count",
+    "last_result",
+  ]);
+  if (s13err) return s13err;
   return null;
 }
 
@@ -565,6 +620,40 @@ async function handleHeartbeat(body, request, env) {
   for (var k = 0; k < HB_NUM_FIELDS.length; k++) {
     var nf = HB_NUM_FIELDS[k];
     if (typeof body[nf] === "number" && isFinite(body[nf])) rec[nf] = body[nf];
+  }
+  // §13: normalise the flat/object forms to the same flat fields.
+  // last_error: string, or {message, at}.
+  if (typeof body.last_error === "string") {
+    rec.last_error = body.last_error;
+  } else if (
+    typeof body.last_error === "object" &&
+    body.last_error !== null &&
+    !Array.isArray(body.last_error)
+  ) {
+    if (typeof body.last_error.message === "string") {
+      rec.last_error = body.last_error.message;
+    }
+    if (typeof body.last_error.at === "string") {
+      rec.last_error_at = body.last_error.at;
+    }
+  }
+  // activation_attempts: number, or {count, last_result}.
+  if (typeof body.activation_attempts === "number" && isFinite(body.activation_attempts)) {
+    rec.activation_attempts = body.activation_attempts;
+  } else if (
+    typeof body.activation_attempts === "object" &&
+    body.activation_attempts !== null &&
+    !Array.isArray(body.activation_attempts)
+  ) {
+    if (
+      typeof body.activation_attempts.count === "number" &&
+      isFinite(body.activation_attempts.count)
+    ) {
+      rec.activation_attempts = body.activation_attempts.count;
+    }
+    if (typeof body.activation_attempts.last_result === "string") {
+      rec.activation_attempt_result = body.activation_attempts.last_result;
+    }
   }
   // The player sends its app version as "v", not "version" — map
   // it so the panel's devices list can show the version.
