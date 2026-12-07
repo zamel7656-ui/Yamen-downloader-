@@ -1,4 +1,8 @@
 // yamen-stats — Cloudflare Worker counter for YZ Player (free tier).
+// Version: 2026-12-07 — hb records store the full heartbeat fields
+// (device_name, mac, playing, play_kind, profile_slot, uptime_s,
+// days_left, lock_state, update_available, maintenance_active,
+// offline_since, trigger) for the panel Devices screen (§2, v1.0.21).
 //
 // Bindings (dashboard): KV namespace bound as STATS_KV.
 // Env var (dashboard, encrypted): STATS_KEY — secret for /stats and
@@ -40,6 +44,14 @@
 //     - Player pulse: stored as last_seen per (serial_hash, device_id)
 //       under hb:<serial_hash>:<device_id>. The panel reads them via
 //       GET /heartbeats. A beat is telemetry, never proof.
+//     - Since 2026-12-07 the hb record also stores the extra fields
+//       the player already sends (device_name, mac, playing, play_kind,
+//       profile_slot, uptime_s, days_left, lock_state, update_available,
+//       maintenance_active, offline_since, trigger) so the panel's
+//       Devices screen can show the full device details. Strings are
+//       capped at 64 chars, numbers must be finite, booleans as-is;
+//       null/absent fields are simply not stored (old records stay
+//       thin until the next real beat).
 //   GET /heartbeats?key=STATS_KEY
 //     - {ok, heartbeats:[...]} all last-seen records, newest first.
 //   POST /sync  {key: STATS_KEY, name, version, content}
@@ -254,7 +266,9 @@ async function handlePinReset(body, request, env) {
   return json({ ok: true, queued: true, id: report.id });
 }
 
-var HB_OPT_FIELDS = ["state", "tier", "version", "platform"];
+var HB_OPT_FIELDS = ["state", "tier", "version", "platform", "device_name", "mac", "play_kind", "lock_state", "trigger", "offline_since"];
+var HB_BOOL_FIELDS = ["playing", "update_available", "maintenance_active"];
+var HB_NUM_FIELDS = ["profile_slot", "uptime_s", "days_left"];
 
 function validateHeartbeat(body) {
   if (
@@ -281,9 +295,34 @@ function validateHeartbeat(body) {
     var f = HB_OPT_FIELDS[i];
     if (
       body[f] !== undefined &&
+      body[f] !== null &&
       (typeof body[f] !== "string" || body[f].length > 64)
     ) {
       return "bad " + f;
+    }
+  }
+  // Extra heartbeat fields (2026-12-07): booleans and finite numbers.
+  // Null means "not applicable" and is accepted for every optional
+  // field (the player sends offline_since/profile_slot as null);
+  // nulls are never stored.
+  for (var j = 0; j < HB_BOOL_FIELDS.length; j++) {
+    var bf = HB_BOOL_FIELDS[j];
+    if (
+      body[bf] !== undefined &&
+      body[bf] !== null &&
+      typeof body[bf] !== "boolean"
+    ) {
+      return "bad " + bf;
+    }
+  }
+  for (var k = 0; k < HB_NUM_FIELDS.length; k++) {
+    var nf = HB_NUM_FIELDS[k];
+    if (
+      body[nf] !== undefined &&
+      body[nf] !== null &&
+      (typeof body[nf] !== "number" || !isFinite(body[nf]))
+    ) {
+      return "bad " + nf;
     }
   }
   return null;
@@ -308,6 +347,14 @@ async function handleHeartbeat(body, request, env) {
   for (var i = 0; i < HB_OPT_FIELDS.length; i++) {
     var f = HB_OPT_FIELDS[i];
     if (typeof body[f] === "string") rec[f] = body[f];
+  }
+  for (var j = 0; j < HB_BOOL_FIELDS.length; j++) {
+    var bf = HB_BOOL_FIELDS[j];
+    if (typeof body[bf] === "boolean") rec[bf] = body[bf];
+  }
+  for (var k = 0; k < HB_NUM_FIELDS.length; k++) {
+    var nf = HB_NUM_FIELDS[k];
+    if (typeof body[nf] === "number" && isFinite(body[nf])) rec[nf] = body[nf];
   }
   // The player sends its app version as "v", not "version" — map
   // it so the panel's devices list can show the version.
