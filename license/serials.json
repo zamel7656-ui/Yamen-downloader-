@@ -1,3 +1,22 @@
 {
-  "serials": {}
+  "serials": {
+    "a6164a654a61ee145a0ce541827292556712a62896c1708279aee3d2b3f5d5da": {
+      "serial_hash": "a6164a654a61ee145a0ce541827292556712a62896c1708279aee3d2b3f5d5da",
+      "devices": 1,
+      "profile": "1",
+      "expires": "2026-12-09",
+      "features": null,
+      "profiles": null,
+      "generated_by": "admin",
+      "distributor": null,
+      "note": "",
+      "created": "2026-12-08",
+      "program": "player_mobile",
+      "type": "individual",
+      "tier": "pro",
+      "trial": true,
+      "trial_hours": 24,
+      "signature": "a3d3bb146b4b0fcbe939f8b04b027e8a9c08b8a356b5ffbb6ee113c520a2cf6af609e68572ad271224701d25bfa6e6c8be4e1ad23d8bc122a3c61a2d30ad9902"
+    }
+  }
 }
