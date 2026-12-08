@@ -6,10 +6,10 @@
       "device": "TV-UZEBPW",
       "mac": "",
       "activated_at": "2026-12-08T18:26:57.301Z",
-      "last_seen": "2026-12-08T18:26:57.301Z",
+      "last_seen": "2026-12-08T18:38:01+00:00",
       "valid_until": "2026-12-09",
       "signature": "e0013e92497eea1c42eef751cbac3ddc961f6ed1207fb521567be6ceede5b566b8d22694be27beab90e07d93f1ef3ca534453ae9ef59d67757b35115fdda520e"
     }
   ],
-  "signature": "d5625d65de7cbaee3f9196c1e3843fa973d138a528547bd4726daa437ce47d24aeb0eac8cad8125ff801a57f21a08ccd1e4940934ef601414e022153540b8d04"
+  "signature": "1e49f86c5ae4138fd4fe2867a72e5e94100a48724c97510b23a581a2cfe416c70e30787ebbd0beaff6513257fdb4d8893865572f4660828b147c0fc3d71b380b"
 }
