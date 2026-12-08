@@ -1,1 +1,15 @@
-{"activations":[],"updated_at":"2026-11-26"}
+{
+  "activations": [
+    {
+      "serial_hash": "a6164a654a61ee145a0ce541827292556712a62896c1708279aee3d2b3f5d5da",
+      "device_id": "TV-UZEBPW",
+      "device": "TV-UZEBPW",
+      "mac": "",
+      "activated_at": "2026-12-08T18:26:57.301Z",
+      "last_seen": "2026-12-08T18:26:57.301Z",
+      "valid_until": "2026-12-09",
+      "signature": "e0013e92497eea1c42eef751cbac3ddc961f6ed1207fb521567be6ceede5b566b8d22694be27beab90e07d93f1ef3ca534453ae9ef59d67757b35115fdda520e"
+    }
+  ],
+  "signature": "d5625d65de7cbaee3f9196c1e3843fa973d138a528547bd4726daa437ce47d24aeb0eac8cad8125ff801a57f21a08ccd1e4940934ef601414e022153540b8d04"
+}
