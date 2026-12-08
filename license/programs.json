@@ -1,1 +1,41 @@
-{"programs": {"mobile": {"killed": false, "reason": "", "status": "building", "updated": "2026-11-26"}, "mobile_admin": {"killed": false, "reason": "", "status": "building", "updated": "2026-11-26"}, "pc": {"killed": false, "reason": "", "status": "ready", "updated": "2026-11-26"}, "tv": {"killed": false, "reason": "", "status": "soon", "updated": "2026-11-26"}, "kids": {"killed": false, "reason": "", "status": "building", "updated": "2026-11-26"}}}
+{
+  "programs": {
+    "mobile": {
+      "killed": false,
+      "reason": "",
+      "status": "building",
+      "updated": "2026-11-26"
+    },
+    "mobile_admin": {
+      "killed": false,
+      "reason": "",
+      "status": "building",
+      "updated": "2026-11-26"
+    },
+    "pc": {
+      "killed": false,
+      "reason": "",
+      "status": "ready",
+      "updated": "2026-11-26"
+    },
+    "tv": {
+      "killed": false,
+      "reason": "",
+      "status": "soon",
+      "updated": "2026-11-26"
+    },
+    "kids": {
+      "killed": false,
+      "reason": "",
+      "status": "building",
+      "updated": "2026-11-26"
+    },
+    "player_mobile": {
+      "killed": true,
+      "reason": "",
+      "updated": "2026-12-08",
+      "status": "ready"
+    }
+  },
+  "signature": "d00646480bbc47bc4ba8d09cc1e8fdaee9ae3b8e2348ab9da1384e01604cc9087c9212ccde4d8f3258baa740c11d0b4adf47bdf9ae03cd765e7e8b87ca0b950f"
+}
