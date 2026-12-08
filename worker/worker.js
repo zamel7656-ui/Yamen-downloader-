@@ -1,5 +1,124 @@
 // yamen-stats — Cloudflare Worker counter for YZ Player (free tier).
-// Version: 2026-12-07 — §14 audit hardening (v1.0.21).
+// Version: 2026-12-07 — §16 audit hardening (v1.0.21), build
+// "2026-12-07-§16" (see GET /version).
+//   §16 (2026-12-07, third audit): F-1 deploy-order gate — the
+//     N-M5 registry-staleness rule bricks ALL distributor
+//     generation if the live registry is absent/stale, so the
+//     panel must boot-push distributor-accounts.json FIRST and
+//     the deploy must only happen once GET /version shows
+//     distributor_registry.age_days <= 7 (checked live
+//     2026-12-07 ~13:0x EET: /version 404 — live worker is still
+//     the OLD build; /sync vector serials.json:1 + revoked.json:2;
+//     /sync/distributor-accounts.json 404 anonymous — the registry
+//     age is UNVERIFIABLE from outside, so this build is NOT
+//     deployed until the parent confirms the boot push / deploy
+//     order); F-2 per-device heartbeat floor 1 beat/10 s regardless
+//     of IP, PLUS the per-(device,IP) 1/min bucket; F-3 explicit
+//     nulls clear merged heartbeat fields (last_error,
+//     last_error_at, offline_since, free_grace_days_left,
+//     daily_limit_remaining_min, profile_slot); F-4 verify-after-
+//     write in appendActReport (re-read, confirm our id, re-append
+//     once if absent; {stored:false} -> 500 so the caller retries);
+//     F-5 SYNC_S_MAXAGE raised 10 -> 15 (trade-off: a changed
+//     file can take up to ~30 s extra to surface — 15 s edge TTL
+//     on the vector + 15 s on the file fetch — against a 15 s
+//     poll; the etag-before-read alternative cannot save a KV
+//     read, because the etag is a function of the vector content
+//     and validating it requires reading the vector — the edge
+//     cache is the mechanism that avoids the worker entirely);
+//     F-6 N-M2 verify-and-retry documented as a NARROWED
+//     residual (point-in-time, not atomic — concurrent pushes to
+//     different files can still interleave; deriving the vector
+//     from per-file version keys on read would cost a list() per
+//     15-s poll and burn the 1k/day list budget, so it is NOT
+//     done); F-7 ack double-count fixed (acked ids tracked in a
+//     string set, not object identity); F-8 corrupt-repair
+//     fallback checks the spill result ({stored:false} when the
+//     spill fails, never stored:true for a lost report); F-9 lp()
+//     length is now the UTF-8 BYTE count (not UTF-16 units) on
+//     both sides — the panel must implement the identical rule;
+//     the shared test vector gains a non-BMP char (emoji) and a
+//     UUID request_id; F-10 worker + panel signer ship together
+//     (verify GET /version capabilities include
+//     length-prefixed-canonical before the panel ships); the
+//     stale pipe-join test vector in test_worker_audit14.js is
+//     annotated as crypto-only, not the canonical; F-11
+//     request_id must be UUID format (enforced worker-side);
+//     F-12 delivery scans 35 days (GEN_DEDUP_DAYS), like dedup;
+//     F-13 last_ip_hash is now an HMAC-SHA256 keyed by the
+//     dashboard secret IP_HASH_KEY (never in the repo, never
+//     shared with the panel); when IP_HASH_KEY is unset the
+//     per-IP bucket is skipped and the F-2 per-device floor
+//     alone applies (safe degradation, §14-equivalent) and NO
+//     IP-derived field is stored; F-14 /activations scans until
+//     the cursor is found (bounded by the days window) instead
+//     of stopping at the early-exit page; F-15 announcements.json
+//     accepts a top-level ARRAY (player accepts it); F-16
+//     handleGenerateAck authenticates FIRST, then checks
+//     delivery existence (no existence oracle); F-17 parental
+//     rate-limit check-then-act + increment-after-write ACCEPTED
+//     as-is (no code change).
+//   §15 (2026-12-07, second audit): N-C1 guard (Ed25519 edAdd a=-1
+//     fix, RFC 8032 vectors — verified, not regressed); N-H1
+//     heartbeat caps raised to the player contract (current_title /
+//     last_error 200, profile_name 100, last_result 200) and
+//     over-long fields TRUNCATED instead of rejecting the beat;
+//     N-H2 beats merge into the stored record (present fields
+//     overwrite, absent kept); N-H3 heartbeat rate limit gains a
+//     per-IP component (cf-connecting-ip hash); N-H4 stale-beat
+//     compare uses Date.parse() instants and last_seen is stored in
+//     UTC Z form; N-H5 /activations reads per-type keys first,
+//     legacy keys only for pre-§14 dates (<= 2026-12-07, 35-day
+//     TTL), overflow keys only when a flood is indicated; N-H6 GET
+//     /sync + GET /sync/<name> carry s-maxage=10 + ETag (304 on
+//     If-None-Match); N-M1 STATS_KEY-gated DELETE /sync/<name>;
+//     N-M2 vector updates verify-and-retry; N-M3 dist-accts push
+//     writes the registry BEFORE the file and same-version
+//     identical-content re-pushes are idempotent; N-M4 deliver-
+//     then-ack is a hard panel rule, and delivery also consults a
+//     gen-processed:<id> record left by /activations/ack; N-M5 the
+//     distributor registry is refused as stale when its updated_at
+//     is older than 7 days (age also exposed via GET /version);
+//     N-M6 quota is derived from the stored queue (no separate
+//     counter, so no double-billing); N-M7 "activated" added to
+//     HB_STATE_ENUM; N-M8 bump() is approximate (documented) and
+//     the install/open cost comment is corrected (6 reads + 4
+//     writes); N-M9 /stats computes only the requested days,
+//     cache TTL 900 s, cache keyed per days; N-M10 sig is NOT
+//     stored in the queued generate report; N-M11 pinned shapes
+//     for the remaining allowlisted files (from license.js
+//     readers); whole-file signature verification is NOT done
+//     worker-side — no owner-pubkey binding is configured and the
+//     player already verifies-if-present; N-M12 sync versions
+//     bounded to <= 2^31; N-L1 GET /version; N-L2 body-size caps
+//     on all POSTs (413); N-L3 decode failures are 400 and 500s
+//     never carry CORS; N-L4 wrong method on a known path is 405,
+//     OPTIONS allow-headers includes X-STATS-KEY; N-L5
+//     distributor-auth failures collapse to one generic 401;
+//     N-L6 last_error_at + offline_since must be valid ISO,
+//     trigger ∈ {periodic, state, launch}, time_source ∈ {server,
+//     floor, clock}, body.v over 64 is 400 like body.version, v
+//     wins over version when both are sent, app is stored from
+//     the heartbeat; N-L7(e) POST /parental is rate-limited (10
+//     saves/hash/day, 20/IP/day); (a)-(d) stay deferred with H-17;
+//     N-L8 GET /generate/<id> is edge-cached (s-maxage=60) instead
+//     of a write-backed counter (a counter would convert a read
+//     flood into a write flood against the 1k/day budget),
+//     delivery records carry version/delivered_at so a same-
+//     distributor re-delivery is visible, and the effective
+//     receipt window is 7 d delivery TTL vs 30 d ack key; N-L9
+//     corrupt act lists are quarantined + repaired (never
+//     overflow-only), corrupt overflow keys are quarantined +
+//     rebuilt (never 500), ack re-reads before writing, ack
+//     rejects non-string ids with 400; N-L10 /activations cursor
+//     is (received_at, id), not an offset; N-L11 canonical form
+//     is LENGTH-PREFIXED (see CR-2 contract below) — this replaces
+//     the §14 pipe join on BOTH sides; N-L12 allowlist re-verified
+//     against license.js LICENSE_FILES; N-L13 floods are included
+//     only when ?floods=1; N-L14 findActReport scans per-type
+//     keys first, the generate dedup window is 35 days (= queue
+//     retention), the quota counter is removed, bump()'s
+//     check-then-act overshoot is documented as residual.
 //   CR-1 worker: /sync shape-validates content per file name (allowlist
 //     = the player's LICENSE_FILES + distributor-accounts.json, which is
 //     push-only for the registry and NEVER served publicly — see below).
@@ -9,6 +128,10 @@
 //     supplied by the distributor's panel (the worker uses it as the
 //     report id), and enforces a per-distributor daily quota of 100
 //     serials/day (UTC day). Unsigned/legacy requests are refused.
+//     All distributor-auth failures return one generic 401
+//     "unauthorized" (N-L5) — no username-enumeration or suspension
+//     oracle. The registry is refused as stale when its updated_at
+//     is older than REGISTRY_MAX_AGE_DAYS (7) (N-M5).
 //   H-1: rate limiting — 1 heartbeat/min per device (server time),
 //     20 installs/opens per IP/day, per-device/per-serial caps on the
 //     act queue; 429 when limited. Install/open counters are the
@@ -17,11 +140,13 @@
 //   H-15: separate act-queue keys + caps per event type; overflow
 //     spills to act-overflow:<date>:<event> instead of dropping the
 //     oldest; floods are visible via the `floods` field of /stats and
-//     /activations (derived from overflow keys — zero extra writes).
-//   H-16: stale beats (last_seen older than stored) are ignored;
-//     tier ∈ {free, pro, trial}, state ∈ the 11 states evaluate()
-//     emits; negative numbers rejected (days_left allows -1 only:
-//     the player's unlimited-admin sentinel, license.js:1876).
+//     /activations ONLY when ?floods=1 (N-L13) — derived from
+//     overflow keys, zero extra writes.
+//   H-16: stale beats (last_seen older than stored, compared as
+//     Date.parse() instants, N-H4) are ignored; tier ∈ {free, pro,
+//     trial}, state ∈ the 12 states evaluate() emits (N-M7 added
+//     "activated"); negative numbers rejected (days_left allows -1
+//     only: the player's unlimited-admin sentinel, license.js:1876).
 //   H-17: NO CHANGE to /parental (stays for back-compat until the
 //     player switches to the panel-signed parental file).
 //   M-20: client timestamps rejected when >5 min in the future or
@@ -29,19 +154,30 @@
 //     (age capped at 7 days).
 //   M-21: "swap" handler (validate like activate, event "swap").
 //   M-22: /heartbeats, /activations, /stats paginated (limit +
-//     cursor); /activations/ack scoped to named days; /stats cached.
+//     cursor); /activations/ack scoped to named days; /stats cached
+//     15 min, keyed per days value. /activations cursor is
+//     (received_at, id) (N-L10), not an offset.
 //   M-23: retry loops with re-read on the read-modify-write paths;
 //     corrupt stored sync data is REJECTED, not "any version OK".
+//     The vector write verifies-and-retries (N-M2); the ack loop
+//     re-reads before writing (N-L9c).
 //   M-24: /generate delivery verifies the request exists and the
 //     distributor matches; overwrites rejected unless same
-//     distributor; receipt endpoint POST /generate/<id>/ack (Ed25519
-//     over request_id + "|" + distributor, same registry).
+//     distributor (re-delivery bumps version + delivered_at, N-L8);
+//     receipt endpoint POST /generate/<id>/ack (Ed25519 over the
+//     length-prefixed request_id + distributor, same registry).
+//     HARD ORDERING RULE (N-M4): the panel must deliver-then-ack —
+//     acking first removes the queue entry the delivery check
+//     needs; delivery also consults the gen-processed record an
+//     ack leaves behind.
 //   M-25: TTLs — seen:o: 2 days, seen:i: 90 days, act: 35 days,
 //     hb: 30 days. Parental keys stay persistent by design.
+//     Generate dedup window is 35 days (= queue retention, N-L14).
 //   L-17: ?key= still accepted during the migration window;
 //     authenticated responses do NOT send access-control-allow-origin
-//     * (public responses keep it).
-//   L-18: /activations/ack caps ids at 500, optional event filter.
+//     * (public responses keep it). 500s never carry CORS (N-L3).
+//   L-18: /activations/ack caps ids at 500, optional event filter,
+//     non-string ids are 400 (N-L9d).
 //   L-19: generate_request: tier ∈ {free, pro}, months INTEGER 1–120
 //     (this CHANGES the §4 worker rule of 0–120), device_id ≤128,
 //     mac ≤64.
@@ -93,17 +229,19 @@
 //       report: appended to the per-day, per-type queue key
 //       act:<YYYY-MM-DD>:activate (capped at 500 entries; overflow
 //       spills to act-overflow:<YYYY-MM-DD>:activate, 35-day TTL).
-//   GET /stats?key=STATS_KEY[&limit=&cursor=&days=]
-//     - {totals, by_country, by_day, floods} for the admin panel.
-//       Computed aggregates are cached 5 min in KV (stats:cache).
-//       by_country paginates (limit default 50, max 200, cursor =
-//       offset); by_day covers `days` days (default 14, max 30).
-//   GET /activations?key=STATS_KEY[&limit=&cursor=&days=&event=]
-//     - {ok, activations:[...], next_cursor, floods} flat list,
-//       newest first. limit default 100, max 500; cursor is the
-//       offset into the newest-first list; days default 30, max 30;
-//       event filters to one queue type. Overflow entries carry
-//       overflow:true.
+//   GET /stats?key=STATS_KEY[&limit=&cursor=&days=&floods=1]
+//     - {totals, by_country, by_day[, floods]} for the admin panel.
+//       Computed aggregates are cached 15 min in KV
+//       (stats:cache:<days>). by_country paginates (limit default
+//       50, max 200, cursor = offset); by_day covers `days` days
+//       (default 14, max 30) and only those days are computed
+//       (N-M9). floods is included only when ?floods=1 (N-L13).
+//   GET /activations?key=STATS_KEY[&limit=&cursor=&days=&event=&floods=1]
+//     - {ok, activations:[...], next_cursor[, floods]} flat list,
+//       newest first. limit default 100, max 500; cursor is an
+//       opaque (received_at, id) cursor (N-L10); days default 30,
+//       max 30; event filters to one queue type. Overflow entries
+//       carry overflow:true. floods only when ?floods=1 (N-L13).
 //   POST /activations/ack  {key: STATS_KEY, ids: [...], event?, days?}
 //     - removes the listed reports from the queue; {ok, acked: N}.
 //       ids capped at 500; event (optional) restricts the ack to one
@@ -131,9 +269,14 @@
 //     - Player pulse: stored as last_seen per (serial_hash, device_id)
 //       under hb:<serial_hash>:<device_id>, 30-day TTL. The panel
 //       reads them via GET /heartbeats. A beat is telemetry, never
-//       proof. Max 1 beat/min per device (429 over that); a beat
-//       whose last_seen is older than the stored one is ignored
-//       ({ok:true, stale:true}, no write).
+//       proof. Max 1 beat/min per device AND per (device, IP) (429
+//       over that; N-H3); a beat whose last_seen is older than the
+//       stored one is ignored ({ok:true, stale:true}, no write).
+//       Beats MERGE into the stored record (N-H2): present fields
+//       overwrite, absent fields are kept. Over-long string fields
+//       are TRUNCATED to the player contract caps (N-H1), never a
+//       reason to drop the beat. When both v and version are sent,
+//       v wins (N-L6). app is stored (N-L6).
 //   GET /heartbeats?key=STATS_KEY[&limit=&cursor=]
 //     - {ok, heartbeats:[...], next_cursor} — one KV-list page per
 //       call (limit default 100, max 500); records in the page are
@@ -171,32 +314,61 @@
 //       request. Public read: the ciphertext is opaque without the
 //       distributor's private key, and the id is an unguessable
 //       UUID. 404 while the owner has not approved yet. Includes
-//       acked / acked_at when the distributor confirmed receipt.
+//       acked / acked_at when the distributor confirmed receipt,
+//       and version + delivered_at so a same-distributor
+//       re-delivery is visible (N-L8). Edge-cached (s-maxage=60,
+//       ETag) — the read flood protection (N-L8); a write-backed
+//       per-read counter would convert a read flood into a write
+//       flood against the 1k/day budget. Effective receipt window:
+//       the delivery lives 7 days (GEN_TTL) while the ack key
+//       lives 30 days (GEN_ACK_TTL) — the distributor must ack
+//       within 7 days of delivery.
 //   POST /generate/<request_id>/ack  {distributor, username, sig}
 //     - Delivery receipt: the distributor confirms successful
 //       decrypt. Authenticated like CR-2 — Ed25519 signature over
-//       request_id + "|" + distributor with the distributor's
-//       keypair, verified against the stored accounts file.
-//       Stored as gen-ack:<request_id>, 30-day TTL.
+//       the length-prefixed request_id + distributor with the
+//       distributor's keypair, verified against the stored accounts
+//       file. Stored as gen-ack:<request_id>, 30-day TTL.
+//   GET /version
+//     - Public: {ok, version, build, capabilities,
+//       distributor_registry: {present, updated_at, age_days}}.
+//       The version string is "2026-12-07-§15" (N-L1).
+//   DELETE /sync/<name>  {key: STATS_KEY}
+//     - STATS_KEY-gated: clears a corrupt key (N-M1) — deletes
+//       lic:<name> + its vector entry (and the dist-accts registry
+//       when the name is distributor-accounts.json). 404 when
+//       absent.
 //   POST /sync  {key: STATS_KEY, name, version, content}
 //     - Live channel: the panel pushes a license file's content +
-//       a monotonically increasing version after every successful
-//       GitHub publish. Stored as lic:<name>. The worker NEVER
-//       verifies signatures — the signature lives inside the content
-//       and the player verifies it. A version <= the stored version
-//       is rejected (400 "stale version") so an old signed file
-//       replayed cannot overwrite a newer one. Corrupt stored data
+//       a monotonically increasing version (integer 1..2^31, N-M12)
+//       after every successful GitHub publish. Stored as
+//       lic:<name>. The worker NEVER verifies signatures — the
+//       signature lives inside the content and the player verifies
+//       it (whole-file worker-side verification is NOT configured:
+//       no owner-pubkey binding exists in wrangler.toml and the
+//       signature envelope differs per file; the player already
+//       verifies-if-present — N-M11). A version <= the stored
+//       version is rejected (400 "stale version") so an old signed
+//       file replayed cannot overwrite a newer one — EXCEPT a
+//       same-version re-push with IDENTICAL content, which is
+//       idempotent (200) so a panel retry after a partial failure
+//       can re-land the registry write (N-M3). Corrupt stored data
 //       is rejected (400 "corrupt stored data"), never treated as
 //       "any version OK". Only allowlisted names are accepted.
 //       distributor-accounts.json is push-only for the registry
-//       (see L-20 note above) and is NOT added to the version vector.
+//       (see L-20 note above) and is NOT added to the version
+//       vector; its registry write happens BEFORE the file write
+//       (N-M3) so a failed push never leaves a file without a
+//       registry.
 //   GET /sync
 //     - {ok, versions:{<name>: <version>, ...}} version vector, tiny.
-//       Public, no-store. The player polls this every 15 s.
+//       Public. Edge-cached s-maxage=10 + ETag; If-None-Match that
+//       matches returns 304 (N-H6). The player polls this every 15 s.
 //   GET /sync/<name>
 //     - {ok, name, version, updated_at, content} or 404. Public,
-//       no-store — except distributor-accounts.json, which needs
-//       STATS_KEY (see L-20 note above).
+//       edge-cached s-maxage=10 + ETag (304 on match, N-H6) —
+//       except distributor-accounts.json, which needs STATS_KEY
+//       (see L-20 note above).
 //
 // CR-2 AUTH CONTRACT (generate_request + generate ack):
 //   The distributor keypair is Ed25519, created at account creation
@@ -206,48 +378,84 @@
 //   `ed25519_public_key` also accepted). NOTE: the file's existing
 //   `public_key` field is the X25519 sealed-box key for the §4 code
 //   relay — it is NOT the signing key and is never used here.
-//   The distributor's panel signs the canonical request string:
-//     canonical = distributor + "|" + distributor_name + "|" + count
-//       + "|" + profile + "|" + months + "|" + tier + "|" + timestamp
-//       + "|" + request_id
-//   (all as strings, "" for absent optionals). Signature is Ed25519,
-//   hex-encoded, sent as field `sig`; the request also carries
-//   `username` (the distributor's panel username). The worker
-//   verifies: (1) request_id non-empty; (2) username exists in the
-//   stored distributor-accounts registry (pushed via /sync — see
-//   above); (3) username exists, not suspended, linked distributor
-//   == request distributor field; (4) Ed25519 verify of sig over the
-//   canonical string with the registry public key (WebCrypto first,
-//   pure-JS RFC 8032 fallback — never "trust the request's key");
-//   (5) per-distributor daily quota 100 serials/day (sum of count
-//   across queued requests per distributor per UTC day, KV counter
-//   quota:gen:<distributor>:<YYYY-MM-DD>, 1-day TTL); (6) shape
-//   validation (tier ∈ {free, pro}, months integer 1–120,
-//   count integer 1–100, device_id ≤128, mac ≤64).
-//   The generate-ack canonical string is: request_id + "|" +
-//   distributor, signed the same way, same registry checks.
+//   The distributor's panel signs the canonical request string
+//   (N-L11 — LENGTH-PREFIXED, replacing the §14 pipe join on both
+//   sides; no shipped client exists yet, both sides land in this
+//   build; F-9: the length is the UTF-8 BYTE count, identical on
+//   both sides — JS: new TextEncoder().encode(f).length, Python:
+//   len(f.encode("utf-8"))):
+//     canonical = lp(distributor) + lp(distributor_name) +
+//       lp(count) + lp(profile) + lp(months) + lp(tier) +
+//       lp(timestamp) + lp(request_id)
+//     where lp(f) = str(utf8_byte_len(f)) + ":" + f, "" for absent
+//     optionals, all fields as strings. Signature is Ed25519,
+//     hex-encoded, sent as field `sig`; the request also carries
+//     `username` (the distributor's panel username). The worker
+//     verifies: (1) request_id non-empty AND UUID format (F-11);
+//     (2) username exists in the stored distributor-accounts
+//     registry (pushed via /sync — see above);
+//     (3) username exists, not suspended, linked distributor ==
+//     request distributor field; (4) Ed25519 verify of sig over the
+//     canonical string with the registry public key (WebCrypto
+//     first, pure-JS RFC 8032 fallback — never "trust the
+//     request's key"); (5) per-distributor daily quota 100
+//     serials/day (sum of count across queued generate_request
+//     entries for the distributor on the UTC day, derived from the
+//     stored queue — no separate counter, N-M6); (6) shape
+//     validation (tier ∈ {free, pro}, months integer 1–120,
+//     count integer 1–100, device_id ≤128, mac ≤64).
+//   The generate-ack canonical string is lp(request_id) +
+//   lp(distributor), signed the same way, same registry checks.
+//   SHARED TEST VECTOR (N-L11(a) + F-9, throwaway test keypair —
+//   NOT a real distributor key; the panel builder verifies its
+//   signer against this vector before shipping):
+//     distributor: "ahmed", distributor_name: "أحمد محمد 😀",
+//     count: 5, profile: "default", months: 12, tier: "pro",
+//     timestamp: "2026-12-07T09:00:00Z",
+//     request_id: "123e4567-e89b-12d3-a456-426614174000" (UUID, F-11)
+//     canonical: "5:ahmed22:أحمد محمد 😀1:57:default2:123:pro20:2026-12-07T09:00:00Z36:123e4567-e89b-12d3-a456-426614174000"
+//     (distributor_name is 22 UTF-8 bytes: أحمد محمد = 17 bytes +
+//     " " + 😀 = 4 bytes; 12 UTF-16 units / 11 code points — the
+//     byte count is what pins the rule. The §15 vector without
+//     emoji is "5:ahmed17:أحمد محمد1:57:default2:123:pro20:2026-12-07T09:00:00Z5:req-1".)
+//     The signature for this vector is produced in the test suite
+//     (tests/test_worker_audit16.js, "F-9 shared test vector")
+//     with the throwaway keypair it prints; the panel builder
+//     must produce the same canonical string for these inputs.
 //
 // Limits (free tier): 100k Worker requests/day, 100k KV reads/day,
 // 1k KV writes/day, 1k KV lists/day, 1k KV deletes/day. A KV list()
 // is metered separately from reads — that is why GET /sync reads one
 // key instead of listing.
 // Exact per-call costs:
-//   POST /ping install/open, counted: 3 reads + 4 writes (dedupe
-//     read, IP-budget read, mark + 2 bumps + IP counter); a repeat
-//     (dedupe hit) is 1 read, 0 writes. POST /ping activate or
+//   POST /ping install/open, counted: 6 reads + 4 writes (dedupe
+//     read, IP-budget read, mark put, 2 counter bumps each 1 read
+//     + 1 write + 1 read-back, IP counter put); a repeat (dedupe
+//     hit) is 1 read, 0 writes. POST /ping activate or
 //     pin_reset_request or swap: 1 read + 1 write (+1 read for the
-//     per-device cap check, folded into the same read). POST /ping
-//     generate_request: reads for registry + dedup + quota, 1 write
-//     for the queue + 1 for the quota counter. POST /ping heartbeat:
+//     per-device cap check, folded into the same read; +1 read for
+//     the F-4 verify-after-write re-read, +1 read +1 write on the
+//     rare re-append). POST /ping
+//     generate_request: reads for registry + dedup (up to 35 days,
+//     per-type keys) + quota (from the queue, folded into the same
+//     scan), 1 write for the queue append. POST /ping heartbeat:
 //     1 read + 1 write (the read is the rate-limit / stale check).
 //     GET /sync: 1 read, 0 lists. GET /sync/<name>: 1 read.
 //     POST /sync: 2 reads + 2 writes (vector write retried on
-//     failure). GET /activations: reads only until the page is full
-//     (early exit, newest days first). GET /heartbeats: 1 list +
-//     1 read per device on the page. GET /stats: 1 read when the
-//     5-min cache is warm, else ~15 lists + reads. POST
-//     /activations/ack: reads/writes for the named days only
-//     (default: last 7 days).
+//     failure, verified after write). DELETE /sync/<name>: 2 reads
+//     + up to 3 writes. GET /activations: reads only until the page
+//     after the cursor is fully in hand (F-14: per-day interleaved
+//     reads, newest first; per-type keys first, legacy only for
+//     pre-§14 dates, overflow only when a flood is indicated).
+//     GET /heartbeats: 1 list + 1 read per device
+//     on the page. GET /stats: 1 read when the 15-min cache is
+//     warm, else 1 + `days` lists + reads. POST /activations/ack:
+//     reads/writes for the named days only (default: last 7 days).
+//     GET /generate/<id>: 1 read (+1 for the ack key); edge-cached
+//     s-maxage=60 so repeat polls usually cost nothing.
+//     POST /parental: up to 2 reads + 2 writes (rate-limit
+//     counters) + 1 write for the rules.
+//     GET /version: 1 read (registry age).
 // The binding constraint is KV WRITES: a heartbeat every 5 min is
 // 288 writes/day/device, so the free tier covers ~3 devices on
 // heartbeats alone (install/open counters alone would cover ~300
@@ -289,6 +497,24 @@ function totKey(event, cc) {
   return "tot:" + event + ":" + cc;
 }
 
+// --- Build version (N-L1) ---------------------------------------------------
+var WORKER_VERSION = "2026-12-07-§16";
+var WORKER_BUILD_DATE = "2026-12-07";
+var WORKER_CAPABILITIES = [
+  "signed-generate",
+  "length-prefixed-canonical",
+  "per-type-queues",
+  "pagination",
+  "swap-handler",
+  "generate-receipt-ack",
+  "versioned-delivery",
+  "sync-allowlist",
+  "sync-delete",
+  "registry-staleness",
+  "merged-heartbeats",
+  "parental-rate-limit",
+];
+
 // --- TTLs (M-25; seconds) --------------------------------------------------
 var SEEN_OPEN_TTL = 2 * 86400; // seen:o: 2 days
 var SEEN_INSTALL_TTL = 90 * 86400; // seen:i: 90 days
@@ -296,13 +522,37 @@ var ACT_TTL = 35 * 86400; // act: (+ overflow, ack rewrites) 35 days
 var HB_TTL = 30 * 86400; // hb: 30 days (panel treats missing beat as offline)
 var GEN_TTL_SECONDS = 7 * 86400; // gen: 7 days (unchanged)
 var GEN_ACK_TTL = 30 * 86400; // gen-ack: 30 days
-var QUOTA_TTL = 86400; // quota:gen: 1 day
-var STATS_CACHE_TTL = 300; // stats:cache 5 min
+var STATS_CACHE_TTL = 900; // stats:cache 15 min (N-M9)
 var RL_IP_TTL = 2 * 86400; // rl:ip: 2 days (covers the day boundary)
 var HB_MIN_INTERVAL_MS = 60000; // H-1: max 1 heartbeat/min per device
 var IP_INSTALL_OPEN_PER_DAY = 20; // H-1: max 20 installs/opens per IP/day
 var DAILY_QUOTA_SERIALS = 100; // CR-2: max 100 serials/day per distributor
 var ACK_MAX_IDS = 500; // L-18
+var REGISTRY_MAX_AGE_DAYS = 7; // N-M5: distributor registry staleness bound
+var GEN_DEDUP_DAYS = 35; // N-L14: dedup window = queue retention (35 days)
+var LEGACY_CUTOFF_DATE = "2026-12-07"; // N-H5: legacy act keys only hold
+// pre-§14 entries (the §14 deploy date); they age out via the 35-day TTL.
+// N-L2: request-body size caps (characters after JSON parse; the
+// Content-Length pre-check uses the same limits).
+var BODY_CAP_PING = 65536; // 64 KB
+var BODY_CAP_SYNC = 1000000; // 1 MB (matches SYNC_MAX_CONTENT_CHARS)
+var BODY_CAP_GENERATE = 16384; // 16 KB
+var BODY_CAP_PARENTAL = 65536; // 64 KB
+var BODY_CAP_ACK = 65536; // 64 KB (500 ids x ~40 chars + overhead)
+var GEN_READ_S_MAXAGE = 60; // N-L8: edge cache for GET /generate/<id>
+var SYNC_S_MAXAGE = 15; // F-5: edge cache for GET /sync(+/<name>), raised
+// from 10 (a 10 s TTL never helps a 15 s poller). Trade-off: a
+// changed file can take up to ~30 s extra to surface (15 s edge
+// TTL on the vector + 15 s on the file fetch) on top of the 15 s
+// poll — accepted for enforcement pushes, which also have the
+// 30-min GitHub fallback and the 60-s kill/maintenance polls.
+var HB_MIN_INTERVAL_FLOOR_MS = 10000; // F-2: per-device floor — 1 beat
+// per 10 s per device regardless of IP, on top of the per-(device,IP)
+// 1/min bucket. Without it, alternating two egress IPs defeats the
+// 1/min cap entirely (~1 beat/s burns the 1k/day write budget in
+// ~17 min).
+var PARENTAL_PER_HASH_DAY = 10; // N-L7(e): saves per serial_hash per day
+var PARENTAL_PER_IP_DAY = 20; // N-L7(e): saves per IP per day
 
 // --- Act queue (H-15): one key + cap per event type -------------------------
 var ACT_EVENTS = ["activate", "pin_reset_request", "generate_request", "swap"];
@@ -346,19 +596,30 @@ function isOverflowKey(name) {
 
 var HEX64 = /^[0-9a-fA-F]{64}$/;
 var HEX128 = /^[0-9a-fA-F]{128}$/;
+var UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/; // F-11
 var ISO_PREFIX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
 var DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
-// Heartbeat enums (H-16). State: the 11 states evaluate() emits in
+// Heartbeat enums (H-16). State: the 12 states evaluate() emits in
 // license.js (killed, suspended, revoked, not_found, expired, ok,
 // free_disabled, not_activated, free, offline_expired, bad_signature
-// — "activated" is never emitted, H-19). Tier: free/pro/trial.
+// — plus "activated", added in §15 (N-M7); the player does not emit
+// it yet). Tier: free/pro/trial. Trigger (N-L6, pinned from
+// license.js sendHeartbeat call sites): periodic / state / launch.
+// Time source (N-L6, pinned from heartbeatTimeSource()): server /
+// floor / clock. Reason is NOT enum-pinned: evaluate() emits more
+// reason strings than the heartbeat ever carries in one place, so
+// pinning would risk rejecting legitimate beats — it stays a
+// free string (≤64, N-H1 cap) and the observed values are
+// documented in the build report.
 var HB_STATE_ENUM = [
   "killed", "suspended", "revoked", "not_found", "expired", "ok",
   "free_disabled", "not_activated", "free", "offline_expired",
-  "bad_signature",
+  "bad_signature", "activated",
 ];
 var HB_TIER_ENUM = ["free", "pro", "trial"];
+var HB_TRIGGER_ENUM = ["periodic", "state", "launch"];
+var HB_TIME_SOURCE_ENUM = ["server", "floor", "clock"];
 
 function countryOf(request) {
   var cc = (request.cf && request.cf.country) || "XX";
@@ -383,17 +644,155 @@ function clientIp(request) {
   }
 }
 
-function newReportId() {
+// F-13: a keyed hash of the client IP for the heartbeat rate-limit
+// bucket. HMAC-SHA256 keyed by the dashboard secret IP_HASH_KEY
+// (set in the Cloudflare dashboard like STATS_KEY — NEVER in the
+// repo, NEVER shared with the panel). A plain hash of an IPv4
+// address is reversible by brute force over the 2^32 space, so
+// the old FNV-1a bucket hash must never be stored in a
+// panel-visible record again. When IP_HASH_KEY is unset, the
+// per-IP bucket is SKIPPED and the F-2 per-device floor alone
+// applies (safe degradation, §14-equivalent) and NO IP-derived
+// field is stored in the hb record.
+async function ipBucketHash(env, ip) {
+  if (typeof ip !== "string" || !ip) return "";
+  var secret = env && typeof env.IP_HASH_KEY === "string" ? env.IP_HASH_KEY : "";
+  if (!secret) return "";
   try {
-    if (typeof crypto !== "undefined" && crypto.randomUUID) {
-      return crypto.randomUUID();
+    if (typeof crypto === "undefined" || !crypto.subtle) return "";
+    var key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    var mac = await crypto.subtle.sign(
+      "HMAC",
+      key,
+      new TextEncoder().encode(ip)
+    );
+    return bytesToHex(new Uint8Array(mac).slice(0, 8));
+  } catch (e) {
+    return "";
+  }
+}
+
+// F-9: length-prefix one canonical field: str(len(f)) + ":" + f.
+// len is the UTF-8 BYTE count (JS: TextEncoder().encode(f).length;
+// Python: len(f.encode("utf-8")) — identical on both sides, for
+// every character including non-BMP emoji. The §15 rule (JS
+// String.length / Python len() — UTF-16 units vs code points)
+// diverged on any non-BMP character.
+function lp(field) {
+  var s = field === undefined || field === null ? "" : String(field);
+  var n = 0;
+  try {
+    n = new TextEncoder().encode(s).length;
+  } catch (e) {
+    n = s.length;
+  }
+  return String(n) + ":" + s;
+}
+
+// N-L3: decodeURIComponent that reports failure instead of throwing
+// (a bad %-escape in the path used to 500 the request).
+function safeDecode(s) {
+  try {
+    return { ok: true, value: decodeURIComponent(s) };
+  } catch (e) {
+    return { ok: false, value: "" };
+  }
+}
+
+// N-L2: parse a JSON POST body with a size cap. The Content-Length
+// header (always present for real POSTs) is checked BEFORE parsing
+// so an oversized body is refused without ever being read; the
+// post-parse serialized-size check is the backstop for chunked
+// bodies without a Content-Length. Returns {ok:true, body} or
+// {ok:false, error, status}.
+async function parseJsonBody(request, maxChars) {
+  try {
+    if (request.headers && typeof request.headers.get === "function") {
+      var cl = request.headers.get("content-length");
+      if (typeof cl === "string") {
+        var n = parseInt(cl, 10);
+        if (!isNaN(n) && n > maxChars) {
+          return { ok: false, error: "body too large", status: 413 };
+        }
+      }
     }
   } catch (e) {}
-  return (
-    Date.now().toString(36) +
-    "-" +
-    Math.floor(Math.random() * 0xffffffff).toString(16)
-  );
+  var body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return { ok: false, error: "bad json", status: 400 };
+  }
+  try {
+    if (JSON.stringify(body).length > maxChars) {
+      return { ok: false, error: "body too large", status: 413 };
+    }
+  } catch (e) {}
+  return { ok: true, body: body };
+}
+
+// N-H6 / N-L8: public cached response — short edge cache + ETag.
+// The player/panel sends If-None-Match back; a match returns 304
+// with no body. The edge cache is what makes a 15-s poll cheap:
+// the edge serves the cached copy for s-maxage seconds without
+// reaching the worker at all.
+function cachedJson(request, data, etag, sMaxage, auth) {
+  var headers = {
+    "content-type": "application/json",
+    "cache-control": "public, s-maxage=" + sMaxage + ", max-age=0",
+    etag: '"' + etag + '"',
+  };
+  if (!auth) {
+    headers["access-control-allow-origin"] = "*";
+  }
+  try {
+    var inm = request.headers && typeof request.headers.get === "function"
+      ? request.headers.get("if-none-match")
+      : null;
+    if (typeof inm === "string" && inm.replace(/"/g, "") === etag) {
+      return new Response(null, { status: 304, headers: headers });
+    }
+  } catch (e) {}
+  return new Response(JSON.stringify(data), { status: 200, headers: headers });
+}
+
+// Cheap ETag from a string (FNV-1a hex) — no crypto needed for a
+// cache validator.
+function etagOf(s) {
+  var h = 0x811c9dc5;
+  for (var i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = (h * 0x01000193) >>> 0;
+  }
+  return ("0000000" + h.toString(16)).slice(-8) + "-" + s.length;
+}
+
+var REPORT_SEQ = 0; // process-local sequence (see newReportId)
+function newReportId() {
+  // Time-ordered id: Date.now() + a process-local sequence + random
+  // bits. N-L10: the /activations cursor orders by (received_at,
+  // id), so ids must sort the same way as insertion order — a
+  // random UUID would order same-millisecond reports arbitrarily
+  // and break the "newest first" contract. The sequence breaks
+  // same-millisecond ties deterministically within one isolate;
+  // the timestamp prefix keeps order across restarts.
+  var seq = (REPORT_SEQ++).toString(36);
+  var rand = "";
+  try {
+    if (typeof crypto !== "undefined" && crypto.randomUUID) {
+      rand = crypto.randomUUID().slice(0, 8);
+    }
+  } catch (e) {}
+  if (!rand) {
+    rand = Math.floor(Math.random() * 0xffffffff).toString(16);
+  }
+  return Date.now().toString(36) + "-" + seq + "-" + rand;
 }
 
 function parsePagination(url, defLimit, maxLimit) {
@@ -655,6 +1054,16 @@ async function ed25519Verify(pubHex, sigHex, msgStr) {
 // paths below retry with a FRESH re-read (up to 3 attempts) and check
 // for their own id where one exists, so a concurrent writer's report
 // is not silently clobbered by a stale read.
+// N-M8: bump() is APPROXIMATE by design — a lost update under
+// concurrency or a failed read-back loses one increment. Counters
+// are non-critical telemetry (install/open totals); nothing that
+// gates an entitlement decision may use them. The install/open
+// IP-limit check-then-increment has the same check-then-act
+// overshoot: two concurrent counted events can both pass the 20/day
+// check and both increment, so the cap can overshoot by one batch
+// under concurrency (N-L14). When cf-connecting-ip is absent the
+// IP limit is SKIPPED (not lumped into one bucket) — tests and
+// non-CF fronting are unlimited on this axis (N-L14).
 async function bump(kv, key) {
   for (var attempt = 0; attempt < 3; attempt++) {
     var cur = parseInt((await kv.get(key)) || "0", 10) || 0;
@@ -673,18 +1082,39 @@ async function bump(kv, key) {
 // --- Act queue (H-15) -------------------------------------------------------
 // Append one report to today's per-type queue. Returns
 // {stored:true} / {stored:true, dedup:true} / {stored:true,
-// overflow:true} / {limited:true, reason}. A corrupt stored day list
-// is NOT silently reset to []: the report spills to the overflow key
-// (so it is preserved and visible) and the spill is flagged.
+// overflow:true} / {stored:true, repaired:true} / {limited:true,
+// reason}. A corrupt stored day list is QUARANTINED and REPAIRED
+// (N-L9a): the corrupt blob is saved under an act-corrupt: key and
+// the day key is rewritten with the new report, so the type never
+// degrades to overflow-only and then 429. The pre-corruption
+// entries inside the corrupt blob are unrecoverable (the JSON
+// itself is broken) — they stay visible only in the quarantine
+// copy for manual inspection.
+// N-L9(b): a corrupt overflow key must NOT 500 every report of
+// that type. The corrupt blob is quarantined (act-corrupt: key,
+// best-effort — a failed quarantine write still proceeds) and a
+// fresh overflow list is started, so the type keeps working and
+// the evidence is preserved for manual inspection. Returns false
+// only when the overflow cap itself is hit.
 async function spillActOverflow(kv, day, event, report) {
   var key = actOverflowKey(day, event);
   var list = [];
-  try {
-    list = JSON.parse((await kv.get(key)) || "[]");
-  } catch (e) {
-    throw new Error("corrupt overflow");
+  var raw = await kv.get(key);
+  if (raw) {
+    try {
+      list = JSON.parse(raw);
+      if (!Array.isArray(list)) throw new Error("not an array");
+    } catch (e) {
+      try {
+        await kv.put(
+          "act-corrupt:" + day + ":" + event + ":overflow:" + Date.now(),
+          raw,
+          { expirationTtl: ACT_TTL }
+        );
+      } catch (e2) {}
+      list = [];
+    }
   }
-  if (!Array.isArray(list)) throw new Error("corrupt overflow");
   for (var i = 0; i < list.length; i++) {
     if (list[i] && list[i].id === report.id) return false;
   }
@@ -715,8 +1145,33 @@ async function appendActReport(kv, report) {
       }
     }
     if (corrupt) {
-      await spillActOverflow(kv, day, event, report);
-      return { stored: true, overflow: true, corrupt: true };
+      // N-L9(a): quarantine the corrupt blob, then REPAIR the day
+      // key with a fresh list holding this report — the type must
+      // not degrade to overflow-only and then 429. Pre-corruption
+      // entries are lost (unparseable JSON); they live on only in
+      // the quarantine copy.
+      try {
+        await kv.put(
+          "act-corrupt:" + day + ":" + event + ":" + Date.now(),
+          raw,
+          { expirationTtl: ACT_TTL }
+        );
+      } catch (e2) {}
+      try {
+        await kv.put(key, JSON.stringify([report]), {
+          expirationTtl: ACT_TTL,
+        });
+        return { stored: true, repaired: true };
+      } catch (e3) {
+        // Repair write failed: fall back to the overflow spill so
+        // the report is still preserved and visible.
+        // F-8: CHECK the spill result — a false spill (overflow
+        // full, or the id already there) means the report is LOST,
+        // so never report stored:true for it.
+        var spilled = await spillActOverflow(kv, day, event, report);
+        if (!spilled) return { stored: false };
+        return { stored: true, overflow: true, corrupt: true };
+      }
     }
     for (var i = 0; i < list.length; i++) {
       if (list[i] && list[i].id === report.id) {
@@ -760,40 +1215,118 @@ async function appendActReport(kv, report) {
     list.push(report);
     try {
       await kv.put(key, JSON.stringify(list), { expirationTtl: ACT_TTL });
-      return { stored: true };
     } catch (e) {
       if (attempt === 2) throw e;
       // Re-read fresh and retry (dedup check above prevents a
       // double-append if the put actually landed).
+      continue;
     }
+    // F-4: verify-after-write — the retry loop above only re-reads
+    // when kv.put THROWS, so two concurrent appends could both
+    // read list L, both push, both put, and the last writer wins
+    // while BOTH callers were told success. Re-read and confirm
+    // our id is present; if it is absent (a concurrent writer
+    // overwrote us), re-append once on top of the FRESH list and
+    // verify again. If it is still absent, report {stored:false}
+    // so the caller can retry instead of believing it queued.
+    // Cost: +1 read per append (the verify re-read).
+    var verified = await actContains(kv, key, report.id);
+    if (!verified) {
+      var freshRaw = await kv.get(key);
+      var freshList = [];
+      try {
+        freshList = JSON.parse(freshRaw);
+        if (!Array.isArray(freshList)) freshList = [];
+      } catch (e) {
+        freshList = [];
+      }
+      var alreadyThere = false;
+      for (var v = 0; v < freshList.length; v++) {
+        if (freshList[v] && freshList[v].id === report.id) {
+          alreadyThere = true;
+          break;
+        }
+      }
+      if (!alreadyThere) freshList.push(report);
+      await kv.put(key, JSON.stringify(freshList), {
+        expirationTtl: ACT_TTL,
+      });
+      verified = await actContains(kv, key, report.id);
+    }
+    if (!verified) return { stored: false };
+    return { stored: true };
   }
   return { stored: false };
 }
 
+async function actContains(kv, key, id) {
+  var raw = await kv.get(key);
+  if (!raw) return false;
+  var list;
+  try {
+    list = JSON.parse(raw);
+  } catch (e) {
+    return false;
+  }
+  if (!Array.isArray(list)) return false;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].id === id) return true;
+  }
+  return false;
+}
+
 // Find one queued report by id (M-24 delivery check, CR-2 dedup).
-// Scans the newest `days` days for the given event type (per-type
-// keys, overflow keys, and legacy keys). Returns the entry or null.
+// Scans the newest `days` days for the given event type. N-H5 /
+// N-L14: per-type keys FIRST (1 read/day); legacy keys only for
+// dates <= LEGACY_CUTOFF_DATE (pre-§14 entries); overflow keys
+// only when a flood is indicated for that event (one list() via
+// readFloods — cheap — instead of a read per day). Returns the
+// entry or null.
 async function findActReport(kv, id, event, days) {
   var now = new Date();
+  var dayStrs = [];
   for (var d = 0; d < days; d++) {
-    var ds = new Date(now.getTime() - d * 86400000)
-      .toISOString()
-      .slice(0, 10);
-    var keys = actKeysForDay(ds, event);
-    for (var k = 0; k < keys.length; k++) {
-      var raw = await kv.get(keys[k]);
-      if (!raw) continue;
-      var list;
-      try {
-        list = JSON.parse(raw);
-      } catch (e) {
-        continue;
-      }
-      if (!Array.isArray(list)) continue;
-      for (var j = 0; j < list.length; j++) {
-        if (list[j] && list[j].id === id) return list[j];
-      }
-    }
+    dayStrs.push(
+      new Date(now.getTime() - d * 86400000).toISOString().slice(0, 10)
+    );
+  }
+  // 1) Per-type keys, newest first.
+  for (var i = 0; i < dayStrs.length; i++) {
+    var found = await findInKey(kv, actTypeKey(dayStrs[i], event), id);
+    if (found) return found;
+  }
+  // 2) Legacy shared keys, only for pre-§14 dates.
+  for (var j = 0; j < dayStrs.length; j++) {
+    if (dayStrs[j] > LEGACY_CUTOFF_DATE) continue;
+    var legacy = await findInKey(kv, actDayKey(dayStrs[j]), id);
+    if (legacy) return legacy;
+  }
+  // 3) Overflow keys, only when a flood is indicated for this event.
+  var floods = await readFloods(kv);
+  for (var f = 0; f < floods.length; f++) {
+    if (floods[f].event !== event) continue;
+    var over = await findInKey(
+      kv,
+      actOverflowKey(floods[f].date, event),
+      id
+    );
+    if (over) return over;
+  }
+  return null;
+}
+
+async function findInKey(kv, key, id) {
+  var raw = await kv.get(key);
+  if (!raw) return null;
+  var list;
+  try {
+    list = JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+  if (!Array.isArray(list)) return null;
+  for (var j = 0; j < list.length; j++) {
+    if (list[j] && list[j].id === id) return list[j];
   }
   return null;
 }
@@ -849,42 +1382,62 @@ function distributorSigningKey(account) {
   return k.toLowerCase();
 }
 
-// Canonical generate_request string (CR-2 contract): distributor |
-// distributor_name | count | profile | months | tier | timestamp |
-// request_id — all as strings, "" for absent optionals.
+// Canonical generate_request string (CR-2 contract, N-L11):
+// LENGTH-PREFIXED fields in fixed order — lp(distributor) +
+// lp(distributor_name) + lp(count) + lp(profile) + lp(months) +
+// lp(tier) + lp(timestamp) + lp(request_id), where lp(f) =
+// str(len(f)) + ":" + f. This REPLACES the §14 pipe join on both
+// sides (panel + worker); no shipped client exists yet.
 function generateCanonical(body) {
-  var parts = [
-    body.distributor,
-    body.distributor_name,
-    body.count,
-    body.profile,
-    body.months,
-    body.tier,
-    body.timestamp,
-    body.request_id,
-  ];
-  return parts
-    .map(function (v) {
-      return v === undefined || v === null ? "" : String(v);
-    })
-    .join("|");
+  return (
+    lp(body.distributor) +
+    lp(body.distributor_name) +
+    lp(body.count) +
+    lp(body.profile) +
+    lp(body.months) +
+    lp(body.tier) +
+    lp(body.timestamp) +
+    lp(body.request_id)
+  );
+}
+
+// Ack canonical (N-L11): lp(request_id) + lp(distributor).
+function generateAckCanonical(requestId, distributor) {
+  return lp(requestId) + lp(distributor);
 }
 
 // Shared distributor authentication for generate_request and the
 // generate ack (M-24). Returns {ok:true, account} or
-// {ok:false, error}. Failures are 401s: unknown user, suspended,
-// distributor mismatch, missing/unusable key, bad signature — and
-// legacy unsigned requests (no sig/username) are refused outright.
+// {ok:false, error:"unauthorized"}. N-L5: ALL failures collapse to
+// one generic 401 — no username-enumeration or suspension oracle
+// (unknown user, suspended, distributor mismatch, missing/unusable
+// key, bad signature, missing registry, stale registry —
+// indistinguishable from the outside). Legacy unsigned requests
+// (no sig/username) are refused outright.
+// N-M5: the registry is refused as stale when its updated_at is
+// older than REGISTRY_MAX_AGE_DAYS (7 days); a missing or
+// unparseable updated_at is also treated as stale (the panel must
+// always publish one — panel builder's N-M5 item pushes on every
+// change + boot). Registry age is exposed via GET /version so the
+// panel can surface a stale push instead of failing silently.
 async function authenticateDistributor(kv, body, canonical) {
   if (typeof body.username !== "string" || !body.username) {
-    return { ok: false, error: "missing username" };
+    return { ok: false, error: "unauthorized" };
   }
   if (typeof body.sig !== "string" || !HEX128.test(body.sig)) {
-    return { ok: false, error: "missing signature" };
+    return { ok: false, error: "unauthorized" };
   }
   var reg = await getDistributorAccounts(kv);
   if (!reg) {
-    return { ok: false, error: "distributor registry unavailable" };
+    return { ok: false, error: "unauthorized" };
+  }
+  var updatedMs = Date.parse(reg.updated_at);
+  if (
+    typeof reg.updated_at !== "string" ||
+    isNaN(updatedMs) ||
+    Date.now() - updatedMs > REGISTRY_MAX_AGE_DAYS * 86400000
+  ) {
+    return { ok: false, error: "unauthorized" };
   }
   var account = null;
   for (var i = 0; i < reg.accounts.length; i++) {
@@ -894,41 +1447,47 @@ async function authenticateDistributor(kv, body, canonical) {
       break;
     }
   }
-  if (!account) return { ok: false, error: "unknown distributor user" };
-  if (account.suspended) return { ok: false, error: "suspended" };
+  if (!account) return { ok: false, error: "unauthorized" };
+  if (account.suspended) return { ok: false, error: "unauthorized" };
   if (account.distributor !== body.distributor) {
-    return { ok: false, error: "distributor mismatch" };
+    return { ok: false, error: "unauthorized" };
   }
   var pub = distributorSigningKey(account);
-  if (!pub) return { ok: false, error: "no signing key" };
+  if (!pub) return { ok: false, error: "unauthorized" };
   var good = await ed25519Verify(pub, body.sig, canonical);
-  if (!good) return { ok: false, error: "bad signature" };
+  if (!good) return { ok: false, error: "unauthorized" };
   return { ok: true, account: account };
 }
 
-// --- Per-distributor daily quota (CR-2) -------------------------------------
-function quotaKey(distributor, dateStr) {
-  return "quota:gen:" + distributor + ":" + dateStr;
-}
-
-async function getDailyQuota(kv, distributor, dateStr) {
-  var raw = await kv.get(quotaKey(distributor, dateStr));
-  var n = parseInt(raw || "0", 10);
-  return isNaN(n) || n < 0 ? 0 : n;
-}
-
-async function bumpDailyQuota(kv, distributor, dateStr, count) {
-  var key = quotaKey(distributor, dateStr);
-  for (var attempt = 0; attempt < 3; attempt++) {
-    var cur = await getDailyQuota(kv, distributor, dateStr);
-    try {
-      await kv.put(key, String(cur + count), { expirationTtl: QUOTA_TTL });
-      return cur + count;
-    } catch (e) {
-      if (attempt === 2) throw e;
+// --- Per-distributor daily quota (CR-2, N-M6) ------------------------------
+// The quota is DERIVED FROM THE STORED QUEUE — sum of `count`
+// across today's queued generate_request entries for the
+// distributor — not a separate counter. A separate counter can be
+// double-billed when two concurrent same-id requests both pass
+// dedup and both append (only one entry survives, but both
+// increments land); deriving from the queue makes billing and
+// storage the same single write, so double-billing is impossible.
+// Residual (N-L14): two concurrent DIFFERENT requests can both
+// pass the check and both append, overshooting the cap by one
+// batch — KV has no atomic check-and-set, so this is documented,
+// not fixed.
+async function queuedGenerateCount(kv, distributor, dateStr) {
+  var raw = await kv.get(actTypeKey(dateStr, "generate_request"));
+  if (!raw) return 0;
+  var list;
+  try {
+    list = JSON.parse(raw);
+  } catch (e) {
+    return 0;
+  }
+  if (!Array.isArray(list)) return 0;
+  var sum = 0;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].distributor === distributor) {
+      sum += typeof list[i].count === "number" ? list[i].count : 0;
     }
   }
-  return 0;
+  return sum;
 }
 
 // --- Validators ---------------------------------------------------------------
@@ -1096,10 +1655,13 @@ function validateGenerateRequest(body) {
   ) {
     return "bad tier";
   }
+  // F-11: request_id must be a UUID (the panel generates UUIDs).
+  // A predictable id lets anyone enumerate GET /generate/<id>
+  // and harvest sealed ciphertexts / poll in a loop.
   if (
     typeof body.request_id !== "string" ||
     !body.request_id ||
-    body.request_id.length > 128
+    !UUID_RE.test(body.request_id)
   ) {
     return "bad request_id";
   }
@@ -1174,6 +1736,13 @@ async function handleActivate(body, request, env) {
   if (res.limited) {
     return json({ ok: false, error: "rate limited" }, 429);
   }
+  // F-4: the append could not be verified (lost-update race) — the
+  // report is NOT queued; 500 so the caller retries (the player
+  // re-sends failed reports with queued:true; generate retries are
+  // idempotent on request_id).
+  if (res.stored === false) {
+    return json({ ok: false, error: "server error" }, 500);
+  }
   return json({ ok: true, queued: true, id: report.id });
 }
 
@@ -1198,6 +1767,13 @@ async function handlePinReset(body, request, env) {
   var res = await appendActReport(env.STATS_KV, report);
   if (res.limited) {
     return json({ ok: false, error: "rate limited" }, 429);
+  }
+  // F-4: the append could not be verified (lost-update race) — the
+  // report is NOT queued; 500 so the caller retries (the player
+  // re-sends failed reports with queued:true; generate retries are
+  // idempotent on request_id).
+  if (res.stored === false) {
+    return json({ ok: false, error: "server error" }, 500);
   }
   return json({ ok: true, queued: true, id: report.id });
 }
@@ -1225,6 +1801,13 @@ async function handleSwap(body, request, env) {
   if (res.limited) {
     return json({ ok: false, error: "rate limited" }, 429);
   }
+  // F-4: the append could not be verified (lost-update race) — the
+  // report is NOT queued; 500 so the caller retries (the player
+  // re-sends failed reports with queued:true; generate retries are
+  // idempotent on request_id).
+  if (res.stored === false) {
+    return json({ ok: false, error: "server error" }, 500);
+  }
   return json({ ok: true, queued: true, id: report.id });
 }
 
@@ -1242,19 +1825,22 @@ async function handleGenerateRequest(body, request, env) {
     return json({ ok: false, error: auth.error }, 401);
   }
   // Idempotent retry: the same request_id never queues (or bills
-  // quota) twice.
+  // quota) twice. Dedup window is 35 days = queue retention
+  // (N-L14); a retry after 35 days is a new request.
   var existing = await findActReport(
     env.STATS_KV,
     body.request_id,
     "generate_request",
-    7
+    GEN_DEDUP_DAYS
   );
   if (existing) {
     return json({ ok: true, queued: true, id: body.request_id, dedup: true });
   }
-  // Per-distributor daily quota: max 100 serials/day (UTC day).
+  // Per-distributor daily quota: max 100 serials/day (UTC day),
+  // derived from the stored queue (N-M6 — no separate counter, so
+  // no double-billing).
   var day = todayUTC();
-  var used = await getDailyQuota(env.STATS_KV, body.distributor, day);
+  var used = await queuedGenerateCount(env.STATS_KV, body.distributor, day);
   if (used + body.count > DAILY_QUOTA_SERIALS) {
     return json(
       {
@@ -1277,7 +1863,11 @@ async function handleGenerateRequest(body, request, env) {
     distributor_name:
       typeof body.distributor_name === "string" ? body.distributor_name : "",
     username: body.username,
-    sig: body.sig,
+    // N-M10: the signature is NOT stored in the queued report — it
+    // served its purpose in authenticateDistributor above, and a
+    // replayed signature in a panel-visible queue is a needless
+    // artifact. (The 7-day replay freshness window is covered by
+    // the 35-day dedup window.)
     count: body.count,
     profile: typeof body.profile === "string" ? body.profile : "",
     months: body.months,
@@ -1293,7 +1883,13 @@ async function handleGenerateRequest(body, request, env) {
   if (res.limited) {
     return json({ ok: false, error: "rate limited" }, 429);
   }
-  await bumpDailyQuota(env.STATS_KV, body.distributor, day, body.count);
+  // F-4: the append could not be verified (lost-update race) — the
+  // report is NOT queued; 500 so the caller retries (the player
+  // re-sends failed reports with queued:true; generate retries are
+  // idempotent on request_id).
+  if (res.stored === false) {
+    return json({ ok: false, error: "server error" }, 500);
+  }
   return json({ ok: true, queued: true, id: body.request_id });
 }
 
@@ -1314,13 +1910,16 @@ function generateAuthorized(request, body, env) {
   return body && body.key === env.STATS_KEY;
 }
 
+function generateProcessedKey(requestId) {
+  return "gen-processed:" + requestId;
+}
+
 async function handleGenerateDelivery(request, env) {
-  var body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return jsonAuth({ ok: false, error: "bad json" }, 400);
+  var parsed = await parseJsonBody(request, BODY_CAP_GENERATE);
+  if (!parsed.ok) {
+    return jsonAuth({ ok: false, error: parsed.error }, parsed.status);
   }
+  var body = parsed.body;
   if (!generateAuthorized(request, body, env)) {
     return jsonAuth({ ok: false, error: "unauthorized" }, 401);
   }
@@ -1347,13 +1946,33 @@ async function handleGenerateDelivery(request, env) {
   }
   // M-24: the request must exist in the generate_request queue and
   // the distributor must match it — a misdirected delivery is
-  // refused instead of stored.
+  // refused instead of stored. F-12: scan GEN_DEDUP_DAYS (35),
+  // like dedup — the old 30-day scan 404d approvals made on
+  // day 31–35 even though the request still exists in the queue.
+  // N-M4: when the queue entry is gone because the owner already
+  // acked it (deliver-then-ack is the hard ordering rule, but an
+  // ack-first panel would otherwise brick the delivery), a
+  // gen-processed record left by /activations/ack stands in for
+  // the queue entry.
   var queued = await findActReport(
     env.STATS_KV,
     body.request_id,
     "generate_request",
-    30
+    GEN_DEDUP_DAYS
   );
+  if (!queued) {
+    var procRaw = await env.STATS_KV.get(
+      generateProcessedKey(body.request_id)
+    );
+    if (procRaw) {
+      try {
+        var proc = JSON.parse(procRaw);
+        if (proc && typeof proc === "object" && proc.distributor) {
+          queued = { distributor: proc.distributor };
+        }
+      } catch (e) {}
+    }
+  }
   if (!queued) {
     return jsonAuth({ ok: false, error: "unknown request" }, 404);
   }
@@ -1361,6 +1980,8 @@ async function handleGenerateDelivery(request, env) {
     return jsonAuth({ ok: false, error: "distributor mismatch" }, 400);
   }
   var existingRaw = await env.STATS_KV.get(generateKey(body.request_id));
+  var version = 1;
+  var firstDeliveredAt = null;
   if (existingRaw) {
     try {
       var existing = JSON.parse(existingRaw);
@@ -1372,28 +1993,48 @@ async function handleGenerateDelivery(request, env) {
       ) {
         return jsonAuth({ ok: false, error: "distributor mismatch" }, 400);
       }
+      // N-L8: same-distributor re-delivery must not silently
+      // overwrite — the version + delivered_at tell the
+      // distributor the ciphertext changed.
+      if (existing && typeof existing === "object") {
+        version = (typeof existing.version === "number" ? existing.version : 1) + 1;
+        firstDeliveredAt =
+          typeof existing.first_delivered_at === "string"
+            ? existing.first_delivered_at
+            : typeof existing.received_at === "string"
+              ? existing.received_at
+              : null;
+      }
     } catch (e) {
       // Corrupt stored delivery: fall through and overwrite it.
     }
   }
+  var nowIso = new Date().toISOString();
   var delivery = {
     request_id: body.request_id,
     distributor: body.distributor,
     ciphertext: body.ciphertext,
-    received_at: new Date().toISOString(),
+    version: version,
+    delivered_at: nowIso,
+    first_delivered_at: firstDeliveredAt || nowIso,
+    received_at: nowIso,
   };
   await env.STATS_KV.put(
     generateKey(body.request_id),
     JSON.stringify(delivery),
     { expirationTtl: GEN_TTL_SECONDS }
   );
-  return jsonAuth({ ok: true });
+  return jsonAuth({ ok: true, version: version });
 }
 
 async function handleGenerateRead(request, env, requestId) {
   // Public read by design: the ciphertext is a sealed box to the
   // distributor's public key — opaque without his private key —
   // and the request id is an unguessable UUID. 404 until approved.
+  // N-L8: edge-cached (s-maxage=60 + ETag) so a polling loop costs
+  // the worker almost nothing; a write-backed per-read counter
+  // would convert a read flood into a write flood against the
+  // 1k/day budget.
   if (
     typeof requestId !== "string" ||
     !requestId ||
@@ -1419,6 +2060,9 @@ async function handleGenerateRead(request, env, requestId) {
     request_id: stored.request_id,
     distributor: stored.distributor,
     ciphertext: stored.ciphertext,
+    version: typeof stored.version === "number" ? stored.version : 1,
+    delivered_at: stored.delivered_at || stored.received_at,
+    first_delivered_at: stored.first_delivered_at || stored.received_at,
     acked: false,
   };
   var ackRaw = await env.STATS_KV.get(generateAckKey(requestId));
@@ -1431,20 +2075,26 @@ async function handleGenerateRead(request, env, requestId) {
       }
     } catch (e) {}
   }
-  return json(out);
+  return cachedJson(
+    request,
+    out,
+    etagOf("gen:" + requestId + ":" + out.version + ":" + out.delivered_at),
+    GEN_READ_S_MAXAGE,
+    false
+  );
 }
 
 // M-24: delivery receipt. POST /generate/<request_id>/ack
 // {distributor, username, sig} where sig is the Ed25519 hex
-// signature over request_id + "|" + distributor, verified against
+// signature over the length-prefixed request_id + distributor
+// (N-L11: lp(request_id) + lp(distributor)), verified against
 // the stored accounts file exactly like CR-2.
 async function handleGenerateAck(request, env, requestId) {
-  var body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return jsonAuth({ ok: false, error: "bad json" }, 400);
+  var parsed = await parseJsonBody(request, BODY_CAP_GENERATE);
+  if (!parsed.ok) {
+    return jsonAuth({ ok: false, error: parsed.error }, parsed.status);
   }
+  var body = parsed.body;
   if (
     typeof requestId !== "string" ||
     !requestId ||
@@ -1458,6 +2108,18 @@ async function handleGenerateAck(request, env, requestId) {
     body.distributor.length > 64
   ) {
     return jsonAuth({ ok: false, error: "bad distributor" }, 400);
+  }
+  // F-16: authenticate FIRST, then check delivery existence — the
+  // old order (404 for unknown id / 400 for mismatch before auth)
+  // let an unauthenticated caller distinguish "no delivery for
+  // this id" from "delivery exists".
+  var auth = await authenticateDistributor(
+    env.STATS_KV,
+    body,
+    generateAckCanonical(requestId, body.distributor)
+  );
+  if (!auth.ok) {
+    return jsonAuth({ ok: false, error: auth.error }, 401);
   }
   var deliveryRaw = await env.STATS_KV.get(generateKey(requestId));
   if (!deliveryRaw) {
@@ -1475,14 +2137,6 @@ async function handleGenerateAck(request, env, requestId) {
   if (delivery.distributor !== body.distributor) {
     return jsonAuth({ ok: false, error: "distributor mismatch" }, 400);
   }
-  var auth = await authenticateDistributor(
-    env.STATS_KV,
-    body,
-    requestId + "|" + body.distributor
-  );
-  if (!auth.ok) {
-    return jsonAuth({ ok: false, error: auth.error }, 401);
-  }
   await env.STATS_KV.put(
     generateAckKey(requestId),
     JSON.stringify({
@@ -1497,7 +2151,63 @@ async function handleGenerateAck(request, env, requestId) {
 }
 
 // --- Heartbeats (§2 + §13 + §14 H-16 / M-20 / COV-1/2/4/5) ------------------
-var HB_OPT_FIELDS = ["state", "tier", "version", "platform", "device_name", "mac", "play_kind", "lock_state", "trigger", "offline_since", "current_title", "last_error_at", "activation_attempt_result", "reason", "time_source", "profile_name", "update_version"];
+// N-H1: per-field string caps, raised to the player contract
+// (current_title / last_error 200, profile_name 100, last_result
+// 200 — everything else 64). Over-long values are TRUNCATED, not
+// rejected: a future mismatch degrades to a short title, never a
+// dropped device.
+var HB_STR_CAPS = {
+  current_title: 200,
+  last_error: 200,
+  profile_name: 100,
+  activation_attempt_result: 200,
+};
+function hbStrCap(name) {
+  return HB_STR_CAPS[name] || 64;
+}
+// Truncate every capped heartbeat string field in place (flat
+// forms and the §13 object forms). Called before validation so
+// validation never rejects a beat for length.
+function truncateHeartbeatStrings(body) {
+  for (var i = 0; i < HB_OPT_FIELDS.length; i++) {
+    var f = HB_OPT_FIELDS[i];
+    if (typeof body[f] === "string" && body[f].length > hbStrCap(f)) {
+      body[f] = body[f].slice(0, hbStrCap(f));
+    }
+  }
+  if (typeof body.last_error === "string" && body.last_error.length > 200) {
+    body.last_error = body.last_error.slice(0, 200);
+  } else if (
+    typeof body.last_error === "object" &&
+    body.last_error !== null &&
+    !Array.isArray(body.last_error)
+  ) {
+    if (
+      typeof body.last_error.message === "string" &&
+      body.last_error.message.length > 200
+    ) {
+      body.last_error.message = body.last_error.message.slice(0, 200);
+    }
+  }
+  if (
+    typeof body.activation_attempts === "object" &&
+    body.activation_attempts !== null &&
+    !Array.isArray(body.activation_attempts) &&
+    typeof body.activation_attempts.last_result === "string" &&
+    body.activation_attempts.last_result.length > 200
+  ) {
+    body.activation_attempts.last_result =
+      body.activation_attempts.last_result.slice(0, 200);
+  }
+  if (Array.isArray(body.events)) {
+    for (var e = 0; e < body.events.length; e++) {
+      if (typeof body.events[e] === "string" && body.events[e].length > 64) {
+        body.events[e] = body.events[e].slice(0, 64);
+      }
+    }
+  }
+}
+var HB_OPT_FIELDS = ["app", "state", "tier", "version", "platform", "device_name", "mac", "play_kind", "lock_state", "trigger", "offline_since", "current_title", "last_error_at", "activation_attempt_result", "reason", "time_source", "profile_name", "update_version"];
 var HB_BOOL_FIELDS = ["playing", "update_available", "maintenance_active", "admin_activated", "app_lock_enabled", "kids_locked"];
 var HB_NUM_FIELDS = ["profile_slot", "uptime_s", "days_left", "free_grace_days_left", "daily_limit_remaining_min"];
 
@@ -1506,11 +2216,14 @@ var HB_NUM_FIELDS = ["profile_slot", "uptime_s", "days_left", "free_grace_days_l
 // {count, last_result}); both normalise to the same flat stored
 // fields (last_error, last_error_at / activation_attempts,
 // activation_attempt_result). They are validated and stored
-// explicitly, outside the generic loops above.
+// explicitly, outside the generic loops above. N-H1 caps: the
+// string main form is 200 chars (last_error) / the last_result
+// extra form is 200 chars; the `at` extra form is a ≤64 ISO stamp.
 function validateS13Field(body, name, flat, objKeys) {
   var v = body[name];
   if (v === undefined || v === null) return null;
-  if (flat === "string" && typeof v === "string" && v.length <= 64) {
+  var mainCap = name === "last_error" ? 200 : 64;
+  if (flat === "string" && typeof v === "string" && v.length <= mainCap) {
     return null;
   }
   if (flat === "number") {
@@ -1527,7 +2240,7 @@ function validateS13Field(body, name, flat, objKeys) {
     var main = v[objKeys[0]];
     var extra = v[objKeys[1]];
     if (flat === "string") {
-      if (typeof main !== "string" || main.length > 64) return "bad " + name;
+      if (typeof main !== "string" || main.length > mainCap) return "bad " + name;
     } else {
       if (
         typeof main !== "number" ||
@@ -1541,7 +2254,7 @@ function validateS13Field(body, name, flat, objKeys) {
     if (
       extra !== undefined &&
       extra !== null &&
-      (typeof extra !== "string" || extra.length > 64)
+      (typeof extra !== "string" || extra.length > 200)
     ) {
       return "bad " + name;
     }
@@ -1573,7 +2286,7 @@ function validateHeartbeat(body) {
   }
   var fresh = timestampFreshness(body);
   if (fresh) return fresh;
-  // H-16 enums: tier ∈ {free, pro, trial}; state ∈ the 11 states
+  // H-16 enums: tier ∈ {free, pro, trial}; state ∈ the 12 states
   // evaluate() emits (license.js). Unknown values are rejected —
   // the panel must never display an attacker-chosen tier/state.
   if (
@@ -1591,16 +2304,73 @@ function validateHeartbeat(body) {
   ) {
     return "bad state";
   }
+  // N-L6 enums, pinned from license.js: trigger ∈ {periodic,
+  // state, launch} (sendHeartbeat call sites); time_source ∈
+  // {server, floor, clock} (heartbeatTimeSource()). Reason stays
+  // a free string — see the HB enum comment above.
+  if (
+    body.trigger !== undefined &&
+    body.trigger !== null &&
+    (typeof body.trigger !== "string" ||
+      HB_TRIGGER_ENUM.indexOf(body.trigger) === -1)
+  ) {
+    return "bad trigger";
+  }
+  if (
+    body.time_source !== undefined &&
+    body.time_source !== null &&
+    (typeof body.time_source !== "string" ||
+      HB_TIME_SOURCE_ENUM.indexOf(body.time_source) === -1)
+  ) {
+    return "bad time_source";
+  }
   for (var i = 0; i < HB_OPT_FIELDS.length; i++) {
     var f = HB_OPT_FIELDS[i];
-    if (f === "state" || f === "tier") continue; // enum-checked above
+    if (f === "state" || f === "tier" || f === "trigger" || f === "time_source") {
+      continue; // enum-checked above
+    }
     if (
       body[f] !== undefined &&
       body[f] !== null &&
-      (typeof body[f] !== "string" || body[f].length > 64)
+      (typeof body[f] !== "string" || body[f].length > hbStrCap(f))
     ) {
       return "bad " + f;
     }
+  }
+  // N-L6: body.v over 64 is 400, like body.version (consistent —
+  // the old code silently dropped an over-long v).
+  if (
+    body.v !== undefined &&
+    body.v !== null &&
+    (typeof body.v !== "string" || body.v.length > 64)
+  ) {
+    return "bad v";
+  }
+  // N-L6: last_error_at + offline_since must be valid ISO stamps —
+  // garbage is rejected, not stored (the panel sorts on them).
+  // Same for the object form's `at` (which becomes last_error_at).
+  function isoBad(v) {
+    return (
+      typeof v !== "string" ||
+      !ISO_PREFIX.test(v) ||
+      isNaN(Date.parse(v))
+    );
+  }
+  if (body.last_error_at !== undefined && body.last_error_at !== null && isoBad(body.last_error_at)) {
+    return "bad last_error_at";
+  }
+  if (body.offline_since !== undefined && body.offline_since !== null && isoBad(body.offline_since)) {
+    return "bad offline_since";
+  }
+  if (
+    typeof body.last_error === "object" &&
+    body.last_error !== null &&
+    !Array.isArray(body.last_error) &&
+    body.last_error.at !== undefined &&
+    body.last_error.at !== null &&
+    isoBad(body.last_error.at)
+  ) {
+    return "bad last_error";
   }
   // Extra heartbeat fields (2026-12-07): booleans and finite numbers.
   // Null means "not applicable" and is accepted for every optional
@@ -1661,47 +2431,103 @@ function heartbeatKey(serialHash, deviceId) {
 }
 
 async function handleHeartbeat(body, request, env) {
+  // N-H1: truncate over-long string fields BEFORE validation so a
+  // long title never drops the whole beat.
+  truncateHeartbeatStrings(body);
   var err = validateHeartbeat(body);
   if (err) {
     return json({ ok: false, error: err }, 400);
   }
+  // F-13: compute the keyed IP bucket hash ONCE per beat (HMAC is
+  // async); "" when IP_HASH_KEY is unset or no IP is observed.
+  var beatIp = clientIp(request);
+  var beatBucketHash = await ipBucketHash(env, beatIp);
   var key = heartbeatKey(body.serial_hash, body.device_id);
   // H-1 (1 beat/min per device, server time) + H-16 (ignore beats
   // whose last_seen is older than the stored one). One extra read
   // per beat; reads are the cheap half of the budget.
   var storedRaw = await env.STATS_KV.get(key);
+  var stored = null;
   if (storedRaw) {
-    var stored = null;
     try {
       stored = JSON.parse(storedRaw);
     } catch (e) {
       stored = null;
     }
-    if (stored && typeof stored === "object") {
-      if (stored.received_at) {
-        var lastMs = Date.parse(stored.received_at);
-        if (
-          !isNaN(lastMs) &&
-          Date.now() - lastMs < HB_MIN_INTERVAL_MS
-        ) {
-          return json({ ok: false, error: "rate limited" }, 429);
-        }
+  }
+  if (stored && typeof stored === "object") {
+    // F-2: per-device FLOOR first — 1 beat/10 s per device
+    // regardless of IP. Without it, alternating two egress IPs
+    // defeats the 1/min bucket entirely. The floor is the total
+    // write-rate cap the KV budget depends on; the per-IP bucket
+    // below is the refinement that stops a forger suppressing
+    // the real device.
+    if (stored.received_at) {
+      var lastMs = Date.parse(stored.received_at);
+      if (!isNaN(lastMs) && Date.now() - lastMs < HB_MIN_INTERVAL_FLOOR_MS) {
+        return json({ ok: false, error: "rate limited" }, 429);
       }
-      if (
-        typeof stored.last_seen === "string" &&
-        body.timestamp < stored.last_seen
-      ) {
+    }
+    // N-H3: per-IP component — the rate limit is per (device, IP),
+    // not per device alone. A forged beat from an attacker's IP
+    // rate-limits only the attacker's bucket; the real device's
+    // beats (different IP) still land. When no IP is observed
+    // (tests, non-CF fronting) or no keyed bucket hash can be
+    // computed (F-13: IP_HASH_KEY unset), the per-device rule
+    // applies. N-H2 merge (below) also means a forged beat cannot
+    // erase real fields — it can only overwrite fields it actually
+    // sends.
+    if (stored.received_at) {
+      var lastMs2 = Date.parse(stored.received_at);
+      var ip = beatIp;
+      // F-13: the bucket hash is an HMAC keyed by IP_HASH_KEY.
+      // An empty bucket hash (no key configured, or no IP) means
+      // "same bucket" — fall back to the per-device rule.
+      var bucketHash = beatBucketHash;
+      var sameBucket =
+        !ip ||
+        !bucketHash ||
+        !stored.last_ip_hash ||
+        stored.last_ip_hash === bucketHash;
+      if (!isNaN(lastMs2) && sameBucket && Date.now() - lastMs2 < HB_MIN_INTERVAL_MS) {
+        return json({ ok: false, error: "rate limited" }, 429);
+      }
+    }
+    // N-H4: compare Date.parse() INSTANTS, not strings — a beat
+    // with a +05:00 offset is not "older" than a Z-form stamp
+    // with a larger wall-clock string.
+    if (typeof stored.last_seen === "string") {
+      var newMs = Date.parse(body.timestamp);
+      var storedMs = Date.parse(stored.last_seen);
+      if (!isNaN(newMs) && !isNaN(storedMs) && newMs < storedMs) {
         return json({ ok: true, stale: true });
       }
     }
   }
+  // N-H4: normalize last_seen to UTC Z form on write, so stored
+  // stamps compare cleanly everywhere (panel sort, stale check).
   var rec = {
     serial_hash: body.serial_hash,
     device_id: body.device_id,
-    last_seen: body.timestamp,
+    last_seen: new Date(Date.parse(body.timestamp)).toISOString(),
     received_at: new Date().toISOString(),
     country: countryOf(request),
   };
+  // N-H2: merge the incoming beat into the stored record — present
+  // fields overwrite, absent fields are kept. The read already
+  // happened for the rate/stale checks, so this costs nothing
+  // extra. (A corrupt stored record is treated as absent.)
+  if (stored && typeof stored === "object") {
+    for (var sk in stored) {
+      if (sk !== "received_at" && sk !== "country" && sk !== "last_seen") {
+        rec[sk] = stored[sk];
+      }
+    }
+  }
+  // F-13: remember the keyed IP bucket of this beat for the next
+  // check — only when a keyed hash exists. When IP_HASH_KEY is
+  // unset, NO IP-derived field is stored at all.
+  if (beatBucketHash) rec.last_ip_hash = beatBucketHash;
   for (var i = 0; i < HB_OPT_FIELDS.length; i++) {
     var f = HB_OPT_FIELDS[i];
     if (typeof body[f] === "string") rec[f] = body[f];
@@ -1757,6 +2583,22 @@ async function handleHeartbeat(body, request, env) {
   if (typeof body.v === "string" && body.v.length <= 64) {
     rec.version = body.v;
   }
+  // F-3: explicit nulls CLEAR merged fields. The player sends null
+  // exactly when a value is not applicable (last_error null when
+  // none, offline_since null when back online, grace/limit/slot
+  // null when N/A) — with merge, an un-cleared null would leave
+  // one error/offline episode displayed forever (until the 30-day
+  // TTL). last_error:null also clears last_error_at (a timestamp
+  // for an error that no longer exists is stale).
+  var NULL_CLEAR_FIELDS = [
+    "last_error", "last_error_at", "offline_since",
+    "free_grace_days_left", "daily_limit_remaining_min", "profile_slot",
+  ];
+  for (var n = 0; n < NULL_CLEAR_FIELDS.length; n++) {
+    var nf = NULL_CLEAR_FIELDS[n];
+    if (body[nf] === null) delete rec[nf];
+  }
+  if (body.last_error === null) delete rec.last_error_at;
   // One KV write per beat. Telemetry only — never proof of entitlement.
   await env.STATS_KV.put(key, JSON.stringify(rec), {
     expirationTtl: HB_TTL,
@@ -1798,8 +2640,11 @@ async function handleHeartbeats(request, env) {
     all.push(rec);
   }
   all.sort(function (a, b) {
-    var ra = a.last_seen || "";
-    var rb = b.last_seen || "";
+    // N-H4: sort by Date.parse() instants, not strings.
+    var ra = Date.parse(a.last_seen || "");
+    var rb = Date.parse(b.last_seen || "");
+    if (isNaN(ra)) ra = 0;
+    if (isNaN(rb)) rb = 0;
     if (ra < rb) return 1;
     if (ra > rb) return -1;
     return 0;
@@ -1824,6 +2669,7 @@ async function handleHeartbeats(request, env) {
 // lives inside the content and the player verifies it.
 var SYNC_NAME = /^[a-z0-9][a-z0-9_-]*\.json$/i;
 var SYNC_MAX_CONTENT_CHARS = 1000000;
+var SYNC_MAX_VERSION = 2147483647; // N-M12: versions bounded to <= 2^31
 
 // L-20 allowlist: exactly the player's LICENSE_FILES (license.js) —
 // nothing else is servable or pushable on /sync. The panel's
@@ -1856,12 +2702,19 @@ function syncKey(name) {
 // reader would skip it (no .name field).
 var SYNC_VECTOR_KEY = "lic:__versions";
 
-// CR-1 worker half: shape-validate content per file name. Only
-// shapes pinned from evidence are enforced strictly; every other
-// allowlisted name is validated as a JSON object only (the panel's
-// exact top-level shape for those files was not pinned — see the
-// build report). distributor-accounts.json is validated strictly
-// (the panel's distributor_accounts_payload shape).
+// CR-1 worker half: shape-validate content per file name. Shapes
+// are pinned from the player's readers (license.js) where the
+// player consumes the file; every other allowlisted name is
+// validated as a JSON object only (its exact top-level shape was
+// not pinned from a reader — see the build report).
+//   N-M11: whole-file signature verification is NOT done
+//   worker-side. The player's verify-if-present already rejects
+//   tampered enforcement files, and worker-side verification would
+//   need an owner-pubkey binding configured in wrangler.toml plus
+//   a per-file signature-envelope canonicalization — neither
+//   exists today, and a mismatch would brick legitimate pushes.
+//   The public key is public, not secret; the blocker is the
+//   binding + envelope, not secrecy.
 function validateSyncContent(name, content) {
   if (name === "serials.json") {
     // Conservative: when the serials key is present it must be a
@@ -1896,6 +2749,109 @@ function validateSyncContent(name, content) {
     }
     return null;
   }
+  // Pinned shapes (license.js readers):
+  //  revoked.json — {revoked: [...]} (isRevoked reads .revoked)
+  //  activations.json — {activations: [...]}
+  //  banned.json / banned-macs.json — {banned|banned_devices|
+  //    devices: [...]} (isBanned reads those keys)
+  //  suspended.json — {entries: [{target, kind, reason, until}]}
+  //  programs.json — {programs: {<key>: bool|{killed,...}}}
+  //  kill-switch.json — {kill_switch?: bool, programs?: {...}}
+  //  remote-config.json — {programs?: {...}} (applyRemoteConfig)
+  //  free-period.json — {free_until?: string} (legacy)
+  //  prices.json — {plans?: {...}} ({"plans":{"individual":[...]}})
+  //  resets.json — {resets?: {<hash>: {...}}} (checkLock/checkReset)
+  //  locks.json — {locks?: {<hash>: {hash, ...}}}
+  //  contact.json — {whatsapp?, whatsapp2?, email?} (getContact)
+  //  announcements.json — {announcements?: [...]} OR a top-level
+  //    array (getAnnouncements accepts both)
+  //  maintenance.json — {enabled?: bool, ...} (normalizeMaintenance)
+  //  unlocks.json — {unlocks?: {<hash>: {id, at, by}}}
+  function optArray(c, keys) {
+    for (var i = 0; i < keys.length; i++) {
+      if (
+        c[keys[i]] !== undefined &&
+        c[keys[i]] !== null &&
+        !Array.isArray(c[keys[i]])
+      ) {
+        return "bad content: " + keys[i] + " must be an array";
+      }
+    }
+    return null;
+  }
+  function optObject(c, keys) {
+    for (var j = 0; j < keys.length; j++) {
+      if (
+        c[keys[j]] !== undefined &&
+        c[keys[j]] !== null &&
+        (typeof c[keys[j]] !== "object" || Array.isArray(c[keys[j]]))
+      ) {
+        return "bad content: " + keys[j] + " must be an object";
+      }
+    }
+    return null;
+  }
+  function optStringField(c, keys) {
+    for (var k = 0; k < keys.length; k++) {
+      if (
+        c[keys[k]] !== undefined &&
+        c[keys[k]] !== null &&
+        typeof c[keys[k]] !== "string"
+      ) {
+        return "bad content: " + keys[k] + " must be a string";
+      }
+    }
+    return null;
+  }
+  if (name === "revoked.json") return optArray(content, ["revoked"]);
+  if (name === "activations.json") {
+    return optArray(content, ["activations"]);
+  }
+  if (name === "banned.json" || name === "banned-macs.json") {
+    return optArray(content, ["banned", "banned_devices", "devices"]);
+  }
+  if (name === "suspended.json") return optArray(content, ["entries"]);
+  if (name === "programs.json") return optObject(content, ["programs"]);
+  if (name === "kill-switch.json") {
+    if (
+      content.kill_switch !== undefined &&
+      content.kill_switch !== null &&
+      typeof content.kill_switch !== "boolean"
+    ) {
+      return "bad content: kill_switch must be a boolean";
+    }
+    return optObject(content, ["programs"]);
+  }
+  if (name === "remote-config.json") {
+    return optObject(content, ["programs"]);
+  }
+  if (name === "free-period.json") {
+    return optStringField(content, ["free_until"]);
+  }
+  if (name === "prices.json") return optObject(content, ["plans"]);
+  if (name === "resets.json") return optObject(content, ["resets"]);
+  if (name === "locks.json") return optObject(content, ["locks"]);
+  if (name === "contact.json") {
+    return optStringField(content, ["whatsapp", "whatsapp2", "email"]);
+  }
+  if (name === "announcements.json") {
+    // F-15: a top-level ARRAY is legitimate (getAnnouncements
+    // accepts it); the object form is checked for the announcements
+    // key when present.
+    if (Array.isArray(content)) return null;
+    return optArray(content, ["announcements"]);
+  }
+  if (name === "maintenance.json") {
+    if (
+      content.enabled !== undefined &&
+      content.enabled !== null &&
+      typeof content.enabled !== "boolean"
+    ) {
+      return "bad content: enabled must be a boolean";
+    }
+    return null;
+  }
+  if (name === "unlocks.json") return optObject(content, ["unlocks"]);
   // All other allowlisted names: JSON object only (shape uncertain).
   return null;
 }
@@ -1957,12 +2913,11 @@ async function putWithRetry(kv, key, value, options) {
 }
 
 async function handleSyncPush(request, env) {
-  var body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return jsonAuth({ ok: false, error: "bad json" }, 400);
+  var parsed = await parseJsonBody(request, BODY_CAP_SYNC);
+  if (!parsed.ok) {
+    return jsonAuth({ ok: false, error: parsed.error }, parsed.status);
   }
+  var body = parsed.body;
   if (!syncAuthorized(request, env, body)) {
     return jsonAuth({ ok: false, error: "unauthorized" }, 401);
   }
@@ -1976,17 +2931,22 @@ async function handleSyncPush(request, env) {
   if (!isDistAccts && SYNC_ALLOWLIST.indexOf(name) === -1) {
     return jsonAuth({ ok: false, error: "name not allowed" }, 400);
   }
+  // N-M12: versions are bounded to a sane range (1..2^31).
   if (
     typeof body.version !== "number" ||
     !Number.isInteger(body.version) ||
-    body.version < 1
+    body.version < 1 ||
+    body.version > SYNC_MAX_VERSION
   ) {
     return jsonAuth({ ok: false, error: "bad version" }, 400);
   }
   if (
     !body.content ||
     typeof body.content !== "object" ||
-    Array.isArray(body.content)
+    // F-15: announcements.json may be a top-level ARRAY (the player
+    // accepts an array form) — exempt it from the object-only check.
+    // validateSyncContent below checks the array's shape.
+    (Array.isArray(body.content) && name !== "announcements.json")
   ) {
     return jsonAuth({ ok: false, error: "bad content" }, 400);
   }
@@ -2002,8 +2962,8 @@ async function handleSyncPush(request, env) {
   var kv = env.STATS_KV;
   var key = syncKey(name);
   var raw = await kv.get(key);
+  var stored = null;
   if (raw) {
-    var stored;
     try {
       stored = JSON.parse(raw);
     } catch (e) {
@@ -2015,8 +2975,57 @@ async function handleSyncPush(request, env) {
       typeof stored.version === "number" &&
       body.version <= stored.version
     ) {
-      return jsonAuth({ ok: false, error: "stale version" }, 400);
+      // N-M3: a same-version re-push with IDENTICAL content is
+      // idempotent (200) — it lets a panel retry after a partial
+      // failure (e.g. registry written, file write lost) re-land
+      // the missing half. A same-version re-push with DIFFERENT
+      // content is still a 400: the monotonic guard stands.
+      if (
+        body.version === stored.version &&
+        stored.content &&
+        JSON.stringify(stored.content) === contentStr
+      ) {
+        // Fall through and re-do the writes below (file +
+        // registry/vector) so the retry heals the partial state.
+      } else {
+        return jsonAuth({ ok: false, error: "stale version" }, 400);
+      }
     }
+  }
+  if (isDistAccts) {
+    // N-M3: registry BEFORE the file — a failed push never leaves
+    // a file without a registry (the old order wrote the file
+    // first, so a registry-write failure left the push stuck:
+    // the file version was stored, the retry hit "stale version",
+    // and the registry never landed). With the registry first, a
+    // retry after a file-write failure passes the stale check
+    // (file version not stored yet) and re-lands both; with the
+    // idempotent re-push above, a retry after BOTH landed is a
+    // harmless no-op re-write.
+    var redacted = redactDistributorAccounts(body.content);
+    await putWithRetry(
+      kv,
+      DIST_ACCTS_KEY,
+      JSON.stringify(redacted.registry)
+    );
+    await kv.put(
+      key,
+      JSON.stringify({
+        name: name,
+        version: body.version,
+        updated_at: new Date().toISOString(),
+        content: body.content,
+      })
+    );
+    // Registry for CR-2 (redacted) + as-pushed copy for the
+    // key-gated GET. NOT added to the player version vector.
+    return jsonAuth({
+      ok: true,
+      name: name,
+      version: body.version,
+      accounts_stored: redacted.registry.accounts.length,
+      stripped_password_hashes: redacted.stripped,
+    });
   }
   await kv.put(
     key,
@@ -2027,30 +3036,15 @@ async function handleSyncPush(request, env) {
       content: body.content,
     })
   );
-  if (isDistAccts) {
-    // Registry for CR-2 (redacted) + as-pushed copy for the
-    // key-gated GET. NOT added to the player version vector.
-    var redacted = redactDistributorAccounts(body.content);
-    await putWithRetry(
-      kv,
-      DIST_ACCTS_KEY,
-      JSON.stringify(redacted.registry)
-    );
-    return jsonAuth({
-      ok: true,
-      name: name,
-      version: body.version,
-      accounts_stored: redacted.registry.accounts.length,
-      stripped_password_hashes: redacted.stripped,
-    });
-  }
   // Keep the single-key version vector in step with the file.
-  // Retried with a fresh re-read (M-23): a throw here used to
-  // surface as a 500 while the file version was already stored,
-  // leaving the panel's retry stuck on "stale version" — the panel
-  // retries with a bumped version, and the vector write itself is
-  // now retried first.
-  for (var attempt = 0; attempt < 3; attempt++) {
+  // N-M2: verify-and-retry — after each vector write, re-read
+  // and check OUR entry landed; a concurrent push to another
+  // file can otherwise overwrite the vector and silently drop
+  // our entry (last-writer-wins on one key). Retried up to 5
+  // times with a fresh re-read each time; KV's eventual
+  // consistency can only cause a harmless extra retry (the
+  // merge is idempotent), never a lost version.
+  for (var attempt = 0; attempt < 5; attempt++) {
     var vector = {};
     try {
       vector = JSON.parse((await kv.get(SYNC_VECTOR_KEY)) || "{}");
@@ -2063,10 +3057,15 @@ async function handleSyncPush(request, env) {
     vector[name] = body.version;
     try {
       await kv.put(SYNC_VECTOR_KEY, JSON.stringify(vector));
-      break;
     } catch (e) {
-      if (attempt === 2) throw e;
+      if (attempt === 4) throw e;
+      continue;
     }
+    try {
+      var back = JSON.parse((await kv.get(SYNC_VECTOR_KEY)) || "{}");
+      if (back && back[name] === body.version) break;
+    } catch (e) {}
+    // Not confirmed — loop and re-merge.
   }
   return jsonAuth({ ok: true, name: name, version: body.version });
 }
@@ -2096,7 +3095,94 @@ async function handleSyncVector(request, env) {
       versions = {};
     }
   }
-  return json({ ok: true, versions: versions });
+  // N-H6: short edge cache + ETag — the player polls every 15 s,
+  // and an unchanged poll should cost no KV read at the edge.
+  var body = { ok: true, versions: versions };
+  return cachedJson(
+    request,
+    body,
+    etagOf(JSON.stringify(versions)),
+    SYNC_S_MAXAGE,
+    false
+  );
+}
+
+// N-M1: STATS_KEY-gated DELETE /sync/<name> — clears a corrupt
+// key so a fresh push can land. Deletes lic:<name> + its vector
+// entry (and the dist-accts registry when the name is
+// distributor-accounts.json). 404 when the file is absent.
+async function handleSyncDelete(request, env, name) {
+  if (!authorized(request, env)) {
+    return jsonAuth({ ok: false, error: "unauthorized" }, 401);
+  }
+  if (!SYNC_NAME.test(name)) {
+    return jsonAuth({ ok: false, error: "bad name" }, 400);
+  }
+  var lower = name.toLowerCase();
+  var isDistAccts = lower === DIST_ACCTS_NAME;
+  if (!isDistAccts && SYNC_ALLOWLIST.indexOf(lower) === -1) {
+    return jsonAuth({ ok: false, error: "name not allowed" }, 400);
+  }
+  var kv = env.STATS_KV;
+  var existing = await kv.get(syncKey(lower));
+  if (!existing) {
+    return jsonAuth({ ok: false, error: "not found" }, 404);
+  }
+  await kv.delete(syncKey(lower));
+  if (isDistAccts) {
+    try {
+      await kv.delete(DIST_ACCTS_KEY);
+    } catch (e) {}
+  } else {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      var vector = {};
+      try {
+        vector = JSON.parse((await kv.get(SYNC_VECTOR_KEY)) || "{}");
+      } catch (e) {
+        vector = {};
+      }
+      if (!vector || typeof vector !== "object" || Array.isArray(vector)) {
+        vector = {};
+      }
+      if (vector[lower] === undefined) break;
+      delete vector[lower];
+      try {
+        await kv.put(SYNC_VECTOR_KEY, JSON.stringify(vector));
+        break;
+      } catch (e) {
+        if (attempt === 2) throw e;
+      }
+    }
+  }
+  return jsonAuth({ ok: true, deleted: true, name: lower });
+}
+
+// N-L1: GET /version — build version + capability flags + the
+// distributor registry's age (N-M5), so the coordinator can verify
+// the live URL serves the new worker and the panel can surface a
+// stale registry push. Public, no secrets.
+async function handleVersion(request, env) {
+  var reg = await getDistributorAccounts(env.STATS_KV);
+  var registry = { present: false, updated_at: null, age_days: null };
+  if (reg) {
+    registry.present = true;
+    registry.updated_at =
+      typeof reg.updated_at === "string" ? reg.updated_at : null;
+    var ms = Date.parse(reg.updated_at);
+    if (!isNaN(ms)) {
+      registry.age_days = Math.max(
+        0,
+        Math.floor((Date.now() - ms) / 86400000)
+      );
+    }
+  }
+  return json({
+    ok: true,
+    version: WORKER_VERSION,
+    build: WORKER_BUILD_DATE,
+    capabilities: WORKER_CAPABILITIES,
+    distributor_registry: registry,
+  });
 }
 
 async function handleSyncFile(request, env, name) {
@@ -2148,22 +3234,29 @@ async function handleSyncFile(request, env, name) {
   if (!stored || typeof stored !== "object" || !stored.content) {
     return json({ ok: false, error: "not found" }, 404);
   }
-  return json({
-    ok: true,
-    name: stored.name,
-    version: stored.version,
-    updated_at: stored.updated_at,
-    content: stored.content,
-  });
+  // N-H6: short edge cache + ETag (version is the validator — a
+  // changed file always has a bumped version).
+  return cachedJson(
+    request,
+    {
+      ok: true,
+      name: stored.name,
+      version: stored.version,
+      updated_at: stored.updated_at,
+      content: stored.content,
+    },
+    etagOf(lower + ":" + stored.version),
+    SYNC_S_MAXAGE,
+    false
+  );
 }
 
 async function handlePing(request, env) {
-  var body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return json({ ok: false, error: "bad json" }, 400);
+  var parsed = await parseJsonBody(request, BODY_CAP_PING);
+  if (!parsed.ok) {
+    return json({ ok: false, error: parsed.error }, parsed.status);
   }
+  var body = parsed.body;
   var event = body && body.event;
   if (event === "activate") {
     return await handleActivate(body, request, env);
@@ -2261,11 +3354,18 @@ async function handleStats(request, env) {
   var url = new URL(request.url);
   var page = parsePagination(url, 50, 200);
   var days = parseDaysParam(url, 14, 30);
+  var wantFloods = url.searchParams.get("floods") === "1";
   var kv = env.STATS_KV;
-  // M-22: /stats is cached 5 min in KV — the uncached computation
-  // costs ~15 lists + hundreds of reads per call.
+  // N-M9: /stats is cached 15 min in KV, keyed PER days value
+  // (stats:cache:<days>) — the old single key cached the 30-day
+  // aggregate and served it sliced, which was correct but hid the
+  // cost. The uncached computation costs 1 + `days` lists + reads
+  // (31 lists at days=30 — the old "~15 lists" comment was wrong).
+  // N-L13: floods are computed (1 list) only when ?floods=1 — a
+  // plain stats pull no longer pays for the flood scan.
+  var cacheKey = STATS_CACHE_KEY + ":" + days;
   var agg = null;
-  var cached = await kv.get(STATS_CACHE_KEY);
+  var cached = await kv.get(cacheKey);
   if (cached) {
     try {
       var parsed = JSON.parse(cached);
@@ -2290,10 +3390,11 @@ async function handleStats(request, env) {
       byCountry[cc] = byCountry[cc] || { install: 0, open: 0 };
       byCountry[cc][ev] += n;
     }
-    // Last 30 days (sliced to `days` at serve time), oldest first.
+    // N-M9: compute only the requested `days` (oldest first),
+    // not always 30.
     var byDay = [];
     var now = new Date();
-    for (var d = 29; d >= 0; d--) {
+    for (var d = days - 1; d >= 0; d--) {
       var dt = new Date(now.getTime() - d * 86400000);
       var ds = dt.toISOString().slice(0, 10);
       var row = { date: ds, install: 0, open: 0 };
@@ -2321,7 +3422,7 @@ async function handleStats(request, env) {
       });
     agg = { totals: totals, by_country: countries, by_day: byDay };
     try {
-      await kv.put(STATS_CACHE_KEY, JSON.stringify(agg), {
+      await kv.put(cacheKey, JSON.stringify(agg), {
         expirationTtl: STATS_CACHE_TTL,
       });
     } catch (e) {
@@ -2333,16 +3434,63 @@ async function handleStats(request, env) {
     page.cursor + page.limit < agg.by_country.length
       ? String(page.cursor + page.limit)
       : null;
-  var byDay = agg.by_day.slice(Math.max(0, agg.by_day.length - days));
-  var floods = await readFloods(kv);
-  return jsonAuth({
+  var out = {
     ok: true,
     totals: agg.totals,
     by_country: countriesPage,
-    by_day: byDay,
+    by_day: agg.by_day,
     next_cursor: nextCursor,
-    floods: floods,
-  });
+  };
+  if (wantFloods) out.floods = await readFloods(kv);
+  return jsonAuth(out);
+}
+
+// N-L10: /activations cursor is an opaque (received_at, id) pair,
+// base64url-encoded JSON {"r": "<received_at>", "i": "<id>"} —
+// the next page starts strictly after that entry in the
+// newest-first order (received_at desc, id desc). Offset cursors
+// were unstable: an ack between pages shifted every later page.
+function encodeActCursor(receivedAt, id) {
+  try {
+    var s = JSON.stringify({ r: receivedAt, i: id });
+    if (typeof Buffer !== "undefined") {
+      return Buffer.from(s, "utf8").toString("base64url");
+    }
+    // Workers runtime: btoa on a UTF-8 string.
+    var bytes = new TextEncoder().encode(s);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  } catch (e) {
+    return "";
+  }
+}
+
+function decodeActCursor(raw) {
+  if (!raw) return null; // no cursor = first page
+  try {
+    var s;
+    if (typeof Buffer !== "undefined") {
+      s = Buffer.from(raw, "base64url").toString("utf8");
+    } else {
+      var bin = atob(raw.replace(/-/g, "+").replace(/_/g, "/"));
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      s = new TextDecoder().decode(bytes);
+    }
+    var obj = JSON.parse(s);
+    if (
+      !obj ||
+      typeof obj !== "object" ||
+      typeof obj.r !== "string" ||
+      typeof obj.i !== "string"
+    ) {
+      return { bad: true };
+    }
+    return obj;
+  } catch (e) {
+    return { bad: true };
+  }
 }
 
 async function handleActivations(request, env) {
@@ -2350,68 +3498,166 @@ async function handleActivations(request, env) {
     return jsonAuth({ ok: false, error: "unauthorized" }, 401);
   }
   var url = new URL(request.url);
-  var page = parsePagination(url, 100, 500);
+  var limitRaw = parseInt(url.searchParams.get("limit") || "", 10);
+  var limit = isNaN(limitRaw) || limitRaw < 1 ? 100 : Math.min(limitRaw, 500);
+  var cursorRaw = url.searchParams.get("cursor") || "";
+  var cursor = decodeActCursor(cursorRaw);
+  if (cursor && cursor.bad) {
+    return jsonAuth({ ok: false, error: "bad cursor" }, 400);
+  }
   var days = parseDaysParam(url, 30, 30);
   var eventFilter = url.searchParams.get("event") || "";
   if (eventFilter && ACT_EVENTS.indexOf(eventFilter) === -1) {
     return jsonAuth({ ok: false, error: "bad event" }, 400);
   }
+  var wantFloods = url.searchParams.get("floods") === "1";
   var kv = env.STATS_KV;
-  // M-22: newest days first, stop scanning once the page is full —
+  // N-H5: newest days first, stop scanning once the page is full —
   // a quiet queue still scans at most `days` day-keys, and a busy
-  // one usually stops after today. Legacy keys (pre-§14 shared
-  // queue) are read too; their entries carry their own event field
-  // (activate reports have none — they count as "activate").
+  // one usually stops after today. Per-type keys FIRST (hot path);
+  // legacy keys only for pre-§14 dates (<= LEGACY_CUTOFF_DATE)
+  // and only while the page is not full; overflow keys only when
+  // a flood is indicated for the scanned dates (one list() via
+  // readFloods first — cheap — instead of a read per day). The
+  // old code scanned legacy + overflow keys on every day of the
+  // hot path (~270 reads on a quiet 30-day queue).
   var all = [];
   var now = new Date();
+  var dayStrs = [];
   for (var d = 0; d < days; d++) {
-    var dt = new Date(now.getTime() - d * 86400000);
-    var ds = dt.toISOString().slice(0, 10);
-    var keys = actKeysForDay(ds, eventFilter || undefined);
-    for (var k = 0; k < keys.length; k++) {
-      var raw = await kv.get(keys[k]);
-      if (!raw) continue;
-      var list;
-      try {
-        list = JSON.parse(raw);
-      } catch (e) {
-        continue;
-      }
-      if (!Array.isArray(list)) continue;
-      for (var j = 0; j < list.length; j++) {
-        var item = list[j];
-        if (!item || typeof item !== "object") continue;
-        var ev = item.event || "activate";
-        if (eventFilter && ev !== eventFilter) continue;
-        if (isOverflowKey(keys[k])) item = Object.assign({}, item, { overflow: true });
-        all.push(item);
+    dayStrs.push(
+      new Date(now.getTime() - d * 86400000).toISOString().slice(0, 10)
+    );
+  }
+  var types = eventFilter ? [eventFilter] : ACT_EVENTS;
+  function pushList(list, keyName, overflow) {
+    for (var j = 0; j < list.length; j++) {
+      var item = list[j];
+      if (!item || typeof item !== "object") continue;
+      var ev = item.event || "activate";
+      if (eventFilter && ev !== eventFilter) continue;
+      if (overflow) item = Object.assign({}, item, { overflow: true });
+      all.push(item);
+    }
+  }
+  async function readKey(keyName) {
+    var raw = await kv.get(keyName);
+    if (!raw) return;
+    var list;
+    try {
+      list = JSON.parse(raw);
+    } catch (e) {
+      return;
+    }
+    if (!Array.isArray(list)) return;
+    pushList(list, keyName, isOverflowKey(keyName));
+  }
+  // F-14: per-day interleaved collection, newest day first.
+  // The old code read ALL per-type keys for all days, then ALL
+  // legacy keys, then overflow — and early-exited at day
+  // granularity on the per-type pass alone. A cursor pointing
+  // into day N could therefore fall outside the early-exit
+  // window: page 2 came back EMPTY (not wrong, but the owner
+  // could not page past the first screen). Now: after each day,
+  // sort what we have and stop ONLY when the cursor is located
+  // (exact match, or the insertion point = first entry strictly
+  // older than the cursor) AND more than `limit` entries follow
+  // it — or when the days window is exhausted. Without a cursor
+  // the same rule applies with the insertion point at the top
+  // (stop once limit+1 entries are in hand). Legacy keys are
+  // read for their day (pre-§14 dates only); overflow keys for
+  // their day only when a flood is indicated for it (the flood
+  // list is fetched lazily once, and reused for the ?floods=1
+  // response field).
+  var floodsSeen = null;
+  async function floodsFor(day, event) {
+    if (floodsSeen === null) floodsSeen = await readFloods(kv);
+    for (var fi = 0; fi < floodsSeen.length; fi++) {
+      if (floodsSeen[fi].date === day && floodsSeen[fi].event === event) {
+        return true;
       }
     }
-    // Collect ONE entry past the page: that makes hasMore exact
-    // (an exactly-full page would otherwise need a blind extra call
-    // to prove nothing more exists).
-    if (all.length > page.cursor + page.limit) break;
+    return false;
   }
-  // Newest first by received_at (fallback: timestamp). Reverse first so
-  // reports sharing the same received_at millisecond still come out
-  // newest-first (stable sort keeps the reversed insertion order).
-  all.reverse();
-  all.sort(function (a, b) {
-    var ra = a.received_at || a.timestamp || "";
-    var rb = b.received_at || b.timestamp || "";
-    if (ra < rb) return 1;
-    if (ra > rb) return -1;
-    return 0;
-  });
-  var slice = all.slice(page.cursor, page.cursor + page.limit);
-  var hasMore = all.length > page.cursor + page.limit;
-  var floods = await readFloods(kv);
-  return jsonAuth({
-    ok: true,
-    activations: slice,
-    next_cursor: hasMore ? String(page.cursor + page.limit) : null,
-    floods: floods,
-  });
+  function sortAll() {
+    // Newest first by (received_at, id) — a deterministic total
+    // order, so the (received_at, id) cursor is stable across acks.
+    // Reverse first so reports sharing the same received_at still
+    // come out newest-first (stable sort keeps the reversed
+    // insertion order).
+    all.reverse();
+    all.sort(function (a, b) {
+      var ra = a.received_at || a.timestamp || "";
+      var rb = b.received_at || b.timestamp || "";
+      if (ra < rb) return 1;
+      if (ra > rb) return -1;
+      var ia = a.id || "";
+      var ib = b.id || "";
+      if (ia < ib) return 1;
+      if (ia > ib) return -1;
+      return 0;
+    });
+  }
+  // Index of the first entry strictly older than the cursor in
+  // newest-first order (i.e. where the next page starts), or -1
+  // when the cursor is not yet located in the collected entries.
+  function cursorIndex() {
+    if (!cursor) return 0;
+    for (var ci = 0; ci < all.length; ci++) {
+      var ca = all[ci].received_at || all[ci].timestamp || "";
+      var cb = all[ci].id || "";
+      if (ca < cursor.r || (ca === cursor.r && cb < cursor.i)) {
+        return ci;
+      }
+    }
+    return -1;
+  }
+  for (var di = 0; di < dayStrs.length; di++) {
+    for (var ti = 0; ti < types.length; ti++) {
+      await readKey(actTypeKey(dayStrs[di], types[ti]));
+    }
+    if (dayStrs[di] <= LEGACY_CUTOFF_DATE) {
+      await readKey(actDayKey(dayStrs[di]));
+    }
+    for (var oi = 0; oi < types.length; oi++) {
+      if (await floodsFor(dayStrs[di], types[oi])) {
+        await readKey(actOverflowKey(dayStrs[di], types[oi]));
+      }
+    }
+    sortAll();
+    var cIdx = cursorIndex();
+    // Stop when the page after the cursor is fully in hand
+    // (limit+1 entries follow the cursor), or — with no cursor —
+    // once limit+1 entries are collected.
+    if (cIdx !== -1 && all.length - cIdx > limit) break;
+  }
+  // The sort above already ran after the last day read; sort once
+  // more in case the loop ended on the first day without a sort.
+  sortAll();
+  // Apply the cursor: entries strictly after (received_at, id) in
+  // the newest-first order.
+  var start = 0;
+  if (cursor) {
+    var found = cursorIndex();
+    start = found === -1 ? all.length : found;
+  }
+  var pageItems = all.slice(start, start + limit + 1);
+  var hasMore = pageItems.length > limit;
+  var slice = pageItems.slice(0, limit);
+  var nextCursor = null;
+  if (hasMore && slice.length) {
+    var last = slice[slice.length - 1];
+    nextCursor = encodeActCursor(
+      last.received_at || last.timestamp || "",
+      last.id || ""
+    );
+  }
+  var out = { ok: true, activations: slice, next_cursor: nextCursor };
+  if (wantFloods) {
+    // Reuse the flood scan from step 3 when it ran; otherwise scan now.
+    out.floods = floodsSeen !== null ? floodsSeen : await readFloods(kv);
+  }
+  return jsonAuth(out);
 }
 
 // --- Parental rules ----------------------------------------------------------
@@ -2463,12 +3709,11 @@ function validateParentalRules(rules) {
 }
 
 async function handleParentalSave(request, env) {
-  var body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return json({ ok: false, error: "bad json" }, 400);
+  var parsed = await parseJsonBody(request, BODY_CAP_PARENTAL);
+  if (!parsed.ok) {
+    return json({ ok: false, error: parsed.error }, parsed.status);
   }
+  var body = parsed.body;
   if (
     typeof body.serial_hash !== "string" ||
     !HEX64.test(body.serial_hash)
@@ -2479,12 +3724,43 @@ async function handleParentalSave(request, env) {
   if (err) {
     return json({ ok: false, error: err }, 400);
   }
+  // N-L7(e): rate-limit POST /parental NOW (lands with any worker
+  // change, regardless of the H-17 deferral). Without it, anyone
+  // who knows a public serial hash can burn the 1k/day write
+  // budget and flap the rules. Caps: 10 saves per serial_hash
+  // per day + 20 per IP per day (429 over). The counters are
+  // approximate (bump(), N-M8) — a one-batch overshoot under
+  // concurrency is acceptable for a rate limit.
+  var kv = env.STATS_KV;
+  var day = todayUTC();
+  var hashCount = parseInt(
+    (await kv.get("rl:parental:" + body.serial_hash + ":" + day)) || "0",
+    10
+  ) || 0;
+  if (hashCount >= PARENTAL_PER_HASH_DAY) {
+    return json({ ok: false, error: "rate limited" }, 429);
+  }
+  var ip = clientIp(request);
+  var ipCount = 0;
+  var ipKey = ip ? "rl:parental-ip:" + ip + ":" + day : null;
+  if (ipKey) {
+    ipCount = parseInt((await kv.get(ipKey)) || "0", 10) || 0;
+    if (ipCount >= PARENTAL_PER_IP_DAY) {
+      return json({ ok: false, error: "rate limited" }, 429);
+    }
+  }
   // One KV write per save. Stores exactly the validated fields sent.
   // Parental keys stay persistent by design (M-25).
   await env.STATS_KV.put(
     parentalKey(body.serial_hash),
     JSON.stringify({ rules: body.rules, updated_at: new Date().toISOString() })
   );
+  await kv.put("rl:parental:" + body.serial_hash + ":" + day, String(hashCount + 1), {
+    expirationTtl: RL_IP_TTL,
+  });
+  if (ipKey) {
+    await kv.put(ipKey, String(ipCount + 1), { expirationTtl: RL_IP_TTL });
+  }
   return json({ ok: true });
 }
 
@@ -2516,12 +3792,11 @@ async function handleParentalRead(request, env) {
 }
 
 async function handleActivationsAck(request, env) {
-  var body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return jsonAuth({ ok: false, error: "bad json" }, 400);
+  var parsed = await parseJsonBody(request, BODY_CAP_ACK);
+  if (!parsed.ok) {
+    return jsonAuth({ ok: false, error: parsed.error }, parsed.status);
   }
+  var body = parsed.body;
   if (!env.STATS_KEY) {
     return jsonAuth({ ok: false, error: "unauthorized" }, 401);
   }
@@ -2536,6 +3811,13 @@ async function handleActivationsAck(request, env) {
   }
   if (!Array.isArray(body.ids)) {
     return jsonAuth({ ok: false, error: "bad ids" }, 400);
+  }
+  // N-L9(d): ack must reject non-string ids (400) instead of
+  // silently returning acked:0 for them.
+  for (var ni = 0; ni < body.ids.length; ni++) {
+    if (typeof body.ids[ni] !== "string") {
+      return jsonAuth({ ok: false, error: "bad ids" }, 400);
+    }
   }
   // L-18: ids capped at 500.
   if (body.ids.length > ACK_MAX_IDS) {
@@ -2583,10 +3865,15 @@ async function handleActivationsAck(request, env) {
   }
   var want = {};
   for (var i = 0; i < body.ids.length; i++) {
-    if (typeof body.ids[i] === "string") want[body.ids[i]] = true;
+    want[body.ids[i]] = true;
   }
   var kv = env.STATS_KV;
   var acked = 0;
+  // F-7: ackedIds is the string set of ids counted in THIS call
+  // (drives the gen-processed records below — only newly-counted
+  // generate_request ids get a record).
+  var ackedIds = {};
+  var processedGen = []; // N-M4: generate_request entries acked here
   for (var k = 0; k < dayList.length; k++) {
     var keys = actKeysForDay(dayList[k], eventFilter || undefined);
     for (var ki = 0; ki < keys.length; ki++) {
@@ -2601,6 +3888,7 @@ async function handleActivationsAck(request, env) {
       }
       if (!Array.isArray(list)) continue;
       var kept = [];
+      var ackedItems = []; // items newly counted for this key
       for (var j = 0; j < list.length; j++) {
         var item = list[j];
         if (!item || typeof item !== "object") {
@@ -2608,18 +3896,88 @@ async function handleActivationsAck(request, env) {
           continue;
         }
         var ev = item.event || "activate";
+        // F-7: track acked ids in a STRING SET. The old code used
+        // ackedHere.indexOf(fitem) in the re-read branch — reference
+        // equality on objects freshly JSON.parse'd — which NEVER
+        // matches, so a report acked in the first pass was re-acked
+        // after the re-read and counted twice (double-counted
+        // generation receipts, inflated acked counts).
         if (want[item.id] && (!eventFilter || ev === eventFilter)) {
-          acked++;
+          if (!ackedIds[item.id]) {
+            acked++;
+            ackedIds[item.id] = true;
+            ackedItems.push(item);
+          }
         } else {
           kept.push(item);
         }
       }
       if (kept.length !== list.length) {
+        // N-L9(c): ack-vs-append race — re-read immediately before
+        // writing; if the key changed since our read (a concurrent
+        // append landed), re-apply the filter to the FRESH list so
+        // the appended report is not clobbered. One retry covers
+        // the realistic window; a second interleaving is
+        // vanishingly small and is bounded by the same re-read.
+        var freshRaw = await kv.get(name);
+        if (freshRaw && freshRaw !== raw) {
+          try {
+            var freshList = JSON.parse(freshRaw);
+            if (Array.isArray(freshList)) {
+              kept = [];
+              for (var fj = 0; fj < freshList.length; fj++) {
+                var fitem = freshList[fj];
+                if (!fitem || typeof fitem !== "object") {
+                  kept.push(fitem);
+                  continue;
+                }
+                var fev = fitem.event || "activate";
+                if (want[fitem.id] && (!eventFilter || fev === eventFilter)) {
+                  if (!ackedIds[fitem.id]) {
+                    acked++;
+                    ackedIds[fitem.id] = true;
+                    ackedItems.push(fitem);
+                  }
+                } else {
+                  kept.push(fitem);
+                }
+              }
+            }
+          } catch (e) {
+            // Fresh read unusable: fall through with the original
+            // `kept` (the write below still removes the acked ids
+            // we saw; the concurrent append is retried by its own
+            // caller if it notices).
+          }
+        }
         // One write per affected day key only; the rewrite carries
         // the 35-day TTL (M-25).
         await kv.put(name, JSON.stringify(kept), { expirationTtl: ACT_TTL });
+        for (var ai = 0; ai < ackedItems.length; ai++) {
+          if (ackedItems[ai].event === "generate_request") {
+            processedGen.push(ackedItems[ai]);
+          }
+        }
       }
     }
+  }
+  // N-M4: a generate_request acked here leaves a processed record
+  // (35-day TTL) so a later delivery can still verify the request
+  // existed even though the queue entry is gone. This is the
+  // safety net for an ack-first panel; the hard rule remains
+  // deliver-then-ack.
+  for (var pi = 0; pi < processedGen.length; pi++) {
+    try {
+      await kv.put(
+        generateProcessedKey(processedGen[pi].id),
+        JSON.stringify({
+          request_id: processedGen[pi].id,
+          distributor: processedGen[pi].distributor,
+          acked_at: new Date().toISOString(),
+        }),
+        { expirationTtl: ACT_TTL }
+      );
+    } catch (e) {}
   }
   return jsonAuth({ ok: true, acked: acked });
 }
@@ -2629,8 +3987,10 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: {
         "access-control-allow-origin": "*",
-        "access-control-allow-methods": "GET, POST, OPTIONS",
-        "access-control-allow-headers": "content-type",
+        "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+        // N-L4: preflight allow-headers must include X-STATS-KEY
+        // (the panel sends it on authed calls).
+        "access-control-allow-headers": "content-type, x-stats-key",
       }});
     }
     var url = new URL(request.url);
@@ -2647,21 +4007,31 @@ export default {
       if (url.pathname === "/heartbeats" && request.method === "GET") {
         return await handleHeartbeats(request, env);
       }
+      if (url.pathname === "/version" && request.method === "GET") {
+        return await handleVersion(request, env);
+      }
       if (url.pathname === "/sync" && request.method === "POST") {
         return await handleSyncPush(request, env);
       }
       if (url.pathname === "/sync" && request.method === "GET") {
         return await handleSyncVector(request, env);
       }
+      if (url.pathname.startsWith("/sync/") && request.method === "GET") {
+        var syncName = safeDecode(url.pathname.slice("/sync/".length));
+        if (!syncName.ok) {
+          return json({ ok: false, error: "bad name" }, 400);
+        }
+        return await handleSyncFile(request, env, syncName.value);
+      }
       if (
         url.pathname.startsWith("/sync/") &&
-        request.method === "GET"
+        request.method === "DELETE"
       ) {
-        return await handleSyncFile(
-          request,
-          env,
-          decodeURIComponent(url.pathname.slice("/sync/".length))
-        );
+        var delName = safeDecode(url.pathname.slice("/sync/".length));
+        if (!delName.ok) {
+          return jsonAuth({ ok: false, error: "bad name" }, 400);
+        }
+        return await handleSyncDelete(request, env, delName.value);
       }
       if (url.pathname === "/activations/ack" && request.method === "POST") {
         return await handleActivationsAck(request, env);
@@ -2674,23 +4044,23 @@ export default {
         request.method === "POST" &&
         url.pathname.endsWith("/ack")
       ) {
-        return await handleGenerateAck(
-          request,
-          env,
-          decodeURIComponent(
-            url.pathname.slice("/generate/".length, -"/ack".length)
-          )
+        var ackId = safeDecode(
+          url.pathname.slice("/generate/".length, -"/ack".length)
         );
+        if (!ackId.ok) {
+          return jsonAuth({ ok: false, error: "not found" }, 404);
+        }
+        return await handleGenerateAck(request, env, ackId.value);
       }
       if (
         url.pathname.startsWith("/generate/") &&
         request.method === "GET"
       ) {
-        return await handleGenerateRead(
-          request,
-          env,
-          decodeURIComponent(url.pathname.slice("/generate/".length))
-        );
+        var readId = safeDecode(url.pathname.slice("/generate/".length));
+        if (!readId.ok) {
+          return json({ ok: false, error: "not found" }, 404);
+        }
+        return await handleGenerateRead(request, env, readId.value);
       }
       if (url.pathname === "/parental" && request.method === "POST") {
         return await handleParentalSave(request, env);
@@ -2698,9 +4068,37 @@ export default {
       if (url.pathname === "/parental" && request.method === "GET") {
         return await handleParentalRead(request, env);
       }
+      // N-L4: a wrong method on a KNOWN path is 405, not 404 —
+      // the client has the right URL and the wrong verb.
+      if (isKnownPath(url.pathname)) {
+        return json({ ok: false, error: "method not allowed" }, 405);
+      }
       return json({ ok: false, error: "not found" }, 404);
     } catch (e) {
-      return json({ ok: false, error: "server error" }, 500);
+      // N-L3: 500s never carry CORS (jsonAuth omits the wildcard).
+      return jsonAuth({ ok: false, error: "server error" }, 500);
     }
   },
 };
+
+// N-L4: paths the worker knows (any method). A request to one of
+// these with an unsupported method gets 405; anything else is 404.
+function isKnownPath(pathname) {
+  if (
+    pathname === "/ping" ||
+    pathname === "/stats" ||
+    pathname === "/activations" ||
+    pathname === "/heartbeats" ||
+    pathname === "/sync" ||
+    pathname === "/version" ||
+    pathname === "/activations/ack" ||
+    pathname === "/generate" ||
+    pathname === "/parental"
+  ) {
+    return true;
+  }
+  if (pathname.startsWith("/sync/") || pathname.startsWith("/generate/")) {
+    return true;
+  }
+  return false;
+}
