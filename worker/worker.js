@@ -1,6 +1,82 @@
 // yamen-stats — Cloudflare Worker counter for YZ Player (free tier).
-// Version: 2026-12-07 — §16 audit hardening (v1.0.21), build
-// "2026-12-07-§16" (see GET /version).
+// Version: 2026-12-08 — §17 audit hardening (v1.0.21), build
+// "2026-12-08-§17" (see GET /version).
+//   §17 (2026-12-08, fourth audit): A4-H1 global per-IP heartbeat
+//     bucket — anomalous beats only (a new device's first beat, or
+//     a beat <4 min after the same device's previous beat) are
+//     counted per IP per day (cap 200) and per minute (cap 10),
+//     checked before the per-device logic. Routine 5-min beats are
+//     NEVER counted: a precise per-beat counter would cost +1 KV
+//     write per beat and double heartbeat writes (2 devices:
+//     576 -> 1,152 writes/day, over the 1,000/day free-tier
+//     budget), so the counter only tracks the beats a flood is
+//     made of — rotation (endless new device ids) and fast
+//     re-beats. A healthy household (2-3 devices at 5-min beats)
+//     never touches the counter and can never be capped by it; a
+//     slow wide flood (pre-registered ids at a legit cadence) is
+//     bounded by the new-device count, not by this bucket — the
+//     free tier supports ~3 beating devices total, so fleet growth
+//     past that needs a tier move, not a tighter cap. Counters are
+//     exposed via GET /stats (aggregates, authed) and the limits
+//     via GET /version; A4-H2 heartbeat_ip_bucket flag on
+//     GET /version (true only when IP_HASH_KEY is configured) and
+//     the "safe degradation" comment corrected — the unset-key
+//     state is safe for the BUDGET (the per-device 1/min check
+//     still binds via the sameBucket fallback) but NOT for
+//     suppression (no per-IP distinction without the key); A4-H3
+//     registry signature verification, ENV-GATED: when the
+//     dashboard variable REGISTRY_OWNER_PUBLIC_KEY holds the owner
+//     Ed25519 public key, a distributor-accounts.json push must
+//     carry a valid whole-file signature (panel _sign_file
+//     envelope: Ed25519 over the canonical JSON of the content
+//     minus "signature", sort_keys, compact separators, raw
+//     UTF-8) or it is refused 400 "bad registry signature"; when
+//     the variable is unset the push is accepted exactly as today
+//     and GET /version reports registry_signature_enforced:false
+//     — the live registry MUST be fetched and verified against
+//     the pinned owner key BEFORE the variable is ever set;
+//     A4-M3 both sync caps raised 1 MB -> 5 MB together
+//     (BODY_CAP_SYNC + SYNC_MAX_CONTENT_CHARS; KV values support
+//     25 MB); A4-M4 the vector loop does one final read after
+//     its 5 attempts and returns 500 when our entry is still
+//     unconfirmed, so the panel retries (the idempotent
+//     same-version re-push heals it); A4-M1 the
+//     distributor-accounts GET returns 401 when a key was
+//     presented but is wrong and 404 only when no key was
+//     presented at all, and both responses are header-identical
+//     (no CORS either way); handleSyncPush checks header/?key=
+//     auth BEFORE parsing the body, so a wrong-key caller with
+//     malformed JSON gets 401, not 400; A4-M2 POST
+//     /activations/ack accepts ?key= like every other authed
+//     endpoint (authorized() OR the body key); A4-M5 the flood
+//     scan in /activations runs lazily — the overflow pass for a
+//     day is skipped once the page after the cursor is already
+//     full from per-type + legacy keys, so a busy queue pays no
+//     list at all unless ?floods=1 asks for the field; A4-M6
+//     /stats cache TTL raised 900 s -> 3,600 s (daily aggregates;
+//     worst case 24 uncached computations/day = 744 lists at
+//     days=30, inside the 1,000/day list budget); A4-L1 the
+//     N-H5 test seeds its legacy entry under 2026-12-06
+//     (pre-cutoff), not today — the worker was behaving as
+//     designed; A4-L2 the quiet-/activations cost is ~149 reads
+//     + 1 list (corrected in the cost block); A4-L3 stale header
+//     comments corrected (version string, s-maxage 15, DELETE
+//     cost, quota read, F-4 verify re-read); A4-L4 body.v is
+//     truncated to 64 like the other fields instead of 400ing
+//     the whole beat; A4-L5 GET /generate/<id> etag includes
+//     acked + acked_at; A4-L6 a new last_error with no `at`
+//     deletes the stored last_error_at; A4-L7 a beat with no
+//     keyed hash deletes a stored last_ip_hash; A4-L8 the F-4
+//     re-append re-checks the type cap first and spills to
+//     overflow instead of overshooting it (a duplicate id under
+//     eventual consistency stays a documented residual);
+//     A4-L9 delivery re-reads after the put and retries the
+//     version bump when the stored version/ciphertext is not
+//     ours (500 "delivery conflict" after 3 attempts); A4-L10
+//     GET /version is edge-cached s-maxage=60 + ETag; A4-L11 GET
+//     on /generate/<id>/ack returns 405, not 404. A4-L12
+//     (parental N-L7(a)-(d) with H-17) stays deferred BY DESIGN
+//     — no change.
 //   §16 (2026-12-07, third audit): F-1 deploy-order gate — the
 //     N-M5 registry-staleness rule bricks ALL distributor
 //     generation if the live registry is absent/stale, so the
@@ -12,7 +88,10 @@
 //     /sync/distributor-accounts.json 404 anonymous — the registry
 //     age is UNVERIFIABLE from outside, so this build is NOT
 //     deployed until the parent confirms the boot push / deploy
-//     order); F-2 per-device heartbeat floor 1 beat/10 s regardless
+//     order). NOTE 2026-12-08: the §16 worker IS now live
+//     (GET /version serves 2026-12-07-§16, registry fresh
+//     2026-12-08, 0 accounts) — the deploy-order gate above is
+//     satisfied, not pending; F-2 per-device heartbeat floor 1 beat/10 s regardless
 //     of IP, PLUS the per-(device,IP) 1/min bucket; F-3 explicit
 //     nulls clear merged heartbeat fields (last_error,
 //     last_error_at, offline_since, free_grace_days_left,
@@ -49,8 +128,9 @@
 //     dashboard secret IP_HASH_KEY (never in the repo, never
 //     shared with the panel); when IP_HASH_KEY is unset the
 //     per-IP bucket is skipped and the F-2 per-device floor
-//     alone applies (safe degradation, §14-equivalent) and NO
-//     IP-derived field is stored; F-14 /activations scans until
+//     alone applies (NOT "safe degradation" — see the §17
+//     correction: safe for the budget, not for suppression) and
+//     NO IP-derived field is stored; F-14 /activations scans until
 //     the cursor is found (bounded by the days window) instead
 //     of stopping at the early-exit page; F-15 announcements.json
 //     accepts a top-level ARRAY (player accepts it); F-16
@@ -155,7 +235,8 @@
 //   M-21: "swap" handler (validate like activate, event "swap").
 //   M-22: /heartbeats, /activations, /stats paginated (limit +
 //     cursor); /activations/ack scoped to named days; /stats cached
-//     15 min, keyed per days value. /activations cursor is
+//     1 hour (A4-M6, §17 — was 15 min), keyed per days value.
+//     /activations cursor is
 //     (received_at, id) (N-L10), not an offset.
 //   M-23: retry loops with re-read on the read-modify-write paths;
 //     corrupt stored sync data is REJECTED, not "any version OK".
@@ -231,7 +312,7 @@
 //       spills to act-overflow:<YYYY-MM-DD>:activate, 35-day TTL).
 //   GET /stats?key=STATS_KEY[&limit=&cursor=&days=&floods=1]
 //     - {totals, by_country, by_day[, floods]} for the admin panel.
-//       Computed aggregates are cached 15 min in KV
+//       Computed aggregates are cached 1 hour in KV (A4-M6, §17)
 //       (stats:cache:<days>). by_country paginates (limit default
 //       50, max 200, cursor = offset); by_day covers `days` days
 //       (default 14, max 30) and only those days are computed
@@ -332,7 +413,7 @@
 //   GET /version
 //     - Public: {ok, version, build, capabilities,
 //       distributor_registry: {present, updated_at, age_days}}.
-//       The version string is "2026-12-07-§15" (N-L1).
+//       The version string is "2026-12-08-§17" (N-L1).
 //   DELETE /sync/<name>  {key: STATS_KEY}
 //     - STATS_KEY-gated: clears a corrupt key (N-M1) — deletes
 //       lic:<name> + its vector entry (and the dist-accts registry
@@ -344,10 +425,13 @@
 //       after every successful GitHub publish. Stored as
 //       lic:<name>. The worker NEVER verifies signatures — the
 //       signature lives inside the content and the player verifies
-//       it (whole-file worker-side verification is NOT configured:
-//       no owner-pubkey binding exists in wrangler.toml and the
-//       signature envelope differs per file; the player already
-//       verifies-if-present — N-M11). A version <= the stored
+//       it — EXCEPT distributor-accounts.json, whose whole-file
+//       signature IS verified when the dashboard variable
+//       REGISTRY_OWNER_PUBLIC_KEY is configured (A4-H3, §17);
+//       whole-file verification of the other files is NOT
+//       configured: no owner-pubkey binding exists in wrangler.toml
+//       and the signature envelope differs per file; the player
+//       already verifies-if-present — N-M11). A version <= the stored
 //       version is rejected (400 "stale version") so an old signed
 //       file replayed cannot overwrite a newer one — EXCEPT a
 //       same-version re-push with IDENTICAL content, which is
@@ -362,11 +446,11 @@
 //       registry.
 //   GET /sync
 //     - {ok, versions:{<name>: <version>, ...}} version vector, tiny.
-//       Public. Edge-cached s-maxage=10 + ETag; If-None-Match that
+//       Public. Edge-cached s-maxage=15 + ETag; If-None-Match that
 //       matches returns 304 (N-H6). The player polls this every 15 s.
 //   GET /sync/<name>
 //     - {ok, name, version, updated_at, content} or 404. Public,
-//       edge-cached s-maxage=10 + ETag (304 on match, N-H6) —
+//       edge-cached s-maxage=15 + ETag (304 on match, N-H6) —
 //       except distributor-accounts.json, which needs STATS_KEY
 //       (see L-20 note above).
 //
@@ -433,34 +517,52 @@
 //     + 1 write + 1 read-back, IP counter put); a repeat (dedupe
 //     hit) is 1 read, 0 writes. POST /ping activate or
 //     pin_reset_request or swap: 1 read + 1 write (+1 read for the
-//     per-device cap check, folded into the same read; +1 read for
-//     the F-4 verify-after-write re-read, +1 read +1 write on the
+//     F-4 verify-after-write re-read, +1 read +1 write on the
 //     rare re-append). POST /ping
 //     generate_request: reads for registry + dedup (up to 35 days,
-//     per-type keys) + quota (from the queue, folded into the same
-//     scan), 1 write for the queue append. POST /ping heartbeat:
-//     1 read + 1 write (the read is the rate-limit / stale check).
-//     GET /sync: 1 read, 0 lists. GET /sync/<name>: 1 read.
-//     POST /sync: 2 reads + 2 writes (vector write retried on
-//     failure, verified after write). DELETE /sync/<name>: 2 reads
-//     + up to 3 writes. GET /activations: reads only until the page
-//     after the cursor is fully in hand (F-14: per-day interleaved
-//     reads, newest first; per-type keys first, legacy only for
-//     pre-§14 dates, overflow only when a flood is indicated).
+//     per-type keys) + 1 quota read (queuedGenerateCount does its
+//     own kv.get — NOT folded into the dedup scan), 1 write for
+//     the queue append (+1 read for the F-4 verify re-read).
+//     POST /ping heartbeat: 2 reads + 2 writes at most — the
+//     stored-record read + the IP-bucket counter read, the hb put
+//     + the counter put — but the counter put happens ONLY for
+//     anomalous beats (a new device's first beat, or a beat <4 min
+//     after the same device's previous beat, A4-H1 §17); a routine
+//     5-min beat costs 2 reads + 1 write. GET /sync: 1 read, 0
+//     lists. GET /sync/<name>: 1 read. POST /sync: 2 reads + 2
+//     writes (vector write retried on failure, verified after
+//     write; a final read after the loop returns 500 when the
+//     vector entry is still unconfirmed, A4-M4). DELETE
+//     /sync/<name>: up to 4 reads + 3 writes + 1 delete.
+//     GET /activations: reads only until the page after the cursor
+//     is fully in hand (F-14: per-day interleaved reads, newest
+//     first; per-type keys first, legacy only for pre-§14 dates,
+//     overflow only when a flood is indicated AND the page is not
+//     already full — A4-M5 — so a busy queue pays 0 lists without
+//     ?floods=1); a quiet queue costs ~149 reads + 1 list (A4-L2:
+//     4 per-type keys x 30 days = 120 reads + ~29 legacy reads
+//     until the window slides past 2026-12-07 around 2027-01-07).
 //     GET /heartbeats: 1 list + 1 read per device
-//     on the page. GET /stats: 1 read when the 15-min cache is
-//     warm, else 1 + `days` lists + reads. POST /activations/ack:
-//     reads/writes for the named days only (default: last 7 days).
-//     GET /generate/<id>: 1 read (+1 for the ack key); edge-cached
-//     s-maxage=60 so repeat polls usually cost nothing.
-//     POST /parental: up to 2 reads + 2 writes (rate-limit
-//     counters) + 1 write for the rules.
-//     GET /version: 1 read (registry age).
+//     on the page. GET /stats: 1 read when the 1-hour cache is
+//     warm, else 1 + `days` lists + reads (A4-M6: at most 24
+//     uncached computations/day, 744 lists at days=30). POST
+//     /activations/ack: reads/writes for the named days only
+//     (default: last 7 days). GET /generate/<id>: 1 read (+1 for
+//     the ack key); edge-cached s-maxage=60 so repeat polls
+//     usually cost nothing. POST /generate: up to ~36 reads + 1
+//     list + 1 write, +1 read for the delivery verify-after-put
+//     (A4-L9). POST /parental: up to 2 reads + 2 writes
+//     (rate-limit counters) + 1 write for the rules.
+//     GET /version: 1 read (registry age); edge-cached s-maxage=60
+//     (A4-L10), so a poll loop usually costs nothing.
 // The binding constraint is KV WRITES: a heartbeat every 5 min is
 // 288 writes/day/device, so the free tier covers ~3 devices on
 // heartbeats alone (install/open counters alone would cover ~300
 // devices/day). Past that, lengthen the beat interval (player-side)
 // or move the counters to D1 (100k writes/day free) or a paid plan.
+// A4-H1 adds at most 1 extra write per ANOMALOUS beat (new device
+// or <4-min re-beat), never per routine beat — a healthy fleet's
+// write budget is unchanged by the IP bucket.
 
 function json(data, status, opts) {
   var headers = {
@@ -498,8 +600,8 @@ function totKey(event, cc) {
 }
 
 // --- Build version (N-L1) ---------------------------------------------------
-var WORKER_VERSION = "2026-12-07-§16";
-var WORKER_BUILD_DATE = "2026-12-07";
+var WORKER_VERSION = "2026-12-08-§17";
+var WORKER_BUILD_DATE = "2026-12-08";
 var WORKER_CAPABILITIES = [
   "signed-generate",
   "length-prefixed-canonical",
@@ -513,6 +615,8 @@ var WORKER_CAPABILITIES = [
   "registry-staleness",
   "merged-heartbeats",
   "parental-rate-limit",
+  "heartbeat-ip-cap",
+  "registry-signature-gated",
 ];
 
 // --- TTLs (M-25; seconds) --------------------------------------------------
@@ -522,7 +626,10 @@ var ACT_TTL = 35 * 86400; // act: (+ overflow, ack rewrites) 35 days
 var HB_TTL = 30 * 86400; // hb: 30 days (panel treats missing beat as offline)
 var GEN_TTL_SECONDS = 7 * 86400; // gen: 7 days (unchanged)
 var GEN_ACK_TTL = 30 * 86400; // gen-ack: 30 days
-var STATS_CACHE_TTL = 900; // stats:cache 15 min (N-M9)
+var STATS_CACHE_TTL = 3600; // stats:cache 1 hour (A4-M6, §17: daily
+// aggregates — 15 min let up to 96 uncached computations/day through,
+// 2,976 lists/day at days=30 against the 1,000/day budget; 1 hour
+// caps it at 24/day = 744 lists at days=30)
 var RL_IP_TTL = 2 * 86400; // rl:ip: 2 days (covers the day boundary)
 var HB_MIN_INTERVAL_MS = 60000; // H-1: max 1 heartbeat/min per device
 var IP_INSTALL_OPEN_PER_DAY = 20; // H-1: max 20 installs/opens per IP/day
@@ -535,7 +642,12 @@ var LEGACY_CUTOFF_DATE = "2026-12-07"; // N-H5: legacy act keys only hold
 // N-L2: request-body size caps (characters after JSON parse; the
 // Content-Length pre-check uses the same limits).
 var BODY_CAP_PING = 65536; // 64 KB
-var BODY_CAP_SYNC = 1000000; // 1 MB (matches SYNC_MAX_CONTENT_CHARS)
+var BODY_CAP_SYNC = 5000000; // 5 MB (A4-M3, §17: serials.json grows
+// with every serial minted; 1 MB bound at ~1,000-2,000 serials.
+// Raised together with SYNC_MAX_CONTENT_CHARS — the lower of the
+// two always binds, so raising only one would change nothing.
+// KV values support 25 MB; 5 MB covers years of growth.)
+var BODY_CAP_GENERATE = 16384; // 16 KB
 var BODY_CAP_GENERATE = 16384; // 16 KB
 var BODY_CAP_PARENTAL = 65536; // 64 KB
 var BODY_CAP_ACK = 65536; // 64 KB (500 ids x ~40 chars + overhead)
@@ -551,6 +663,24 @@ var HB_MIN_INTERVAL_FLOOR_MS = 10000; // F-2: per-device floor — 1 beat
 // 1/min bucket. Without it, alternating two egress IPs defeats the
 // 1/min cap entirely (~1 beat/s burns the 1k/day write budget in
 // ~17 min).
+var HB_IP_DAY_CAP = 200; // A4-H1 (§17): max ANOMALOUS beats per IP
+// per day — a new device's first beat, or a beat <4 min after the
+// same device's previous beat (HB_FAST_BEAT_MS). Routine 5-min
+// beats are never counted (see the §17 header note): counting
+// every beat would cost +1 KV write per beat and double heartbeat
+// writes, pushing even the known 2-3 device fleet over the
+// 1,000/day free-tier write budget. 200 counted events cost at
+// most 400 writes (hb + counter) worst case, leaving room for the
+// fleet's own beats; a rotation flood is capped after 200 new ids
+// per IP per day, a fast flood after 10/min (below).
+var HB_IP_MIN_CAP = 10; // A4-H1 (§17): max anomalous beats per IP
+// per UTC minute — the burst blunt. A healthy household peaks at
+// ~3 simultaneous first beats (all devices powered on at once).
+var HB_FAST_BEAT_MS = 240000; // A4-H1 (§17): a beat <4 min after
+// the same device's previous beat is "fast" (the player beats
+// every 5 min; anything closer is a flood, a replay, or a
+// crash-loop) and counts toward the per-IP bucket. A routine
+// 5-min beat does not.
 var PARENTAL_PER_HASH_DAY = 10; // N-L7(e): saves per serial_hash per day
 var PARENTAL_PER_IP_DAY = 20; // N-L7(e): saves per IP per day
 
@@ -651,9 +781,14 @@ function clientIp(request) {
 // address is reversible by brute force over the 2^32 space, so
 // the old FNV-1a bucket hash must never be stored in a
 // panel-visible record again. When IP_HASH_KEY is unset, the
-// per-IP bucket is SKIPPED and the F-2 per-device floor alone
-// applies (safe degradation, §14-equivalent) and NO IP-derived
-// field is stored in the hb record.
+// per-IP bucket is SKIPPED and the F-2 per-device floor plus the
+// per-device 1/min check (via the sameBucket fallback) alone
+// apply — this is safe for the BUDGET but NOT for suppression
+// (A4-H2, §17 correction of the old "safe degradation" comment:
+// without the key there is no per-IP distinction, so a forger
+// who knows a victim's serial_hash + device_id can still suppress
+// the real device's beats one minute at a time) — and NO
+// IP-derived field is stored in the hb record.
 async function ipBucketHash(env, ip) {
   if (typeof ip !== "string" || !ip) return "";
   var secret = env && typeof env.IP_HASH_KEY === "string" ? env.IP_HASH_KEY : "";
@@ -678,6 +813,54 @@ async function ipBucketHash(env, ip) {
   }
 }
 
+// A4-H1 (§17): the global per-IP heartbeat bucket. One counter
+// key per IP (or keyed bucket hash) per UTC day:
+//   rl:hb-ip:h:<bucketHash>:<YYYY-MM-DD>  (IP_HASH_KEY set)
+//   rl:hb-ip:ip:<raw ip>:<YYYY-MM-DD>     (key unset — same raw-IP
+//   keying the install/open rl:ip: keys already use; the key name
+//   is never served anywhere)
+// Value: {"count":N,"minute":"YYYY-MM-DDTHH:MM","minute_count":M}
+// counting ANOMALOUS beats only (see the §17 header note): a new
+// device's first beat, or a beat <HB_FAST_BEAT_MS after the same
+// device's previous beat. Routine 5-min beats never touch this
+// key — no read-modify-write, no cap. When IP_HASH_KEY is unset
+// the bucket still counts (raw IP), so the flood cap works in
+// both states; only the per-device suppression distinction needs
+// the key. When no IP is observed at all (tests, non-CF
+// fronting) the bucket is skipped, never lumped.
+function hbIpBucketId(env, ip, bucketHash) {
+  if (typeof ip !== "string" || !ip) return "";
+  if (bucketHash) return "h:" + bucketHash;
+  return "ip:" + ip;
+}
+
+function hbIpCounterKey(bucketId, day) {
+  return "rl:hb-ip:" + bucketId + ":" + day;
+}
+
+function hbIpMinuteNow() {
+  return new Date().toISOString().slice(0, 16);
+}
+
+async function readHbIpCounter(kv, bucketId, day) {
+  var raw = await kv.get(hbIpCounterKey(bucketId, day));
+  if (!raw) return { count: 0, minute: "", minute_count: 0 };
+  try {
+    var obj = JSON.parse(raw);
+    if (!obj || typeof obj !== "object") {
+      return { count: 0, minute: "", minute_count: 0 };
+    }
+    return {
+      count: typeof obj.count === "number" ? obj.count : 0,
+      minute: typeof obj.minute === "string" ? obj.minute : "",
+      minute_count:
+        typeof obj.minute_count === "number" ? obj.minute_count : 0,
+    };
+  } catch (e) {
+    return { count: 0, minute: "", minute_count: 0 };
+  }
+}
+
 // F-9: length-prefix one canonical field: str(len(f)) + ":" + f.
 // len is the UTF-8 BYTE count (JS: TextEncoder().encode(f).length;
 // Python: len(f.encode("utf-8")) — identical on both sides, for
@@ -693,6 +876,87 @@ function lp(field) {
     n = s.length;
   }
   return String(n) + ":" + s;
+}
+
+// A4-H3 (§17): canonical JSON identical to the panel's
+// yamen_license.canonical_json — json.dumps(obj, sort_keys=True,
+// separators=(",", ":"), ensure_ascii=False). Object keys sorted
+// recursively, no whitespace, non-ASCII left raw. (Python escapes
+// " \ and control chars the same way JSON.stringify does; floats
+// would differ — 1.0 vs 1 — but no signed registry payload carries
+// a float.) The panel signs distributor-accounts.json with
+// _sign_file: signature = Ed25519 hex over this canonical form
+// of the payload WITHOUT the "signature" field.
+function canonicalJson(v) {
+  if (v === null) return "null";
+  if (typeof v === "number") {
+    if (!isFinite(v)) return "null";
+    return JSON.stringify(v);
+  }
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "string") return JSON.stringify(v);
+  if (Array.isArray(v)) {
+    var parts = [];
+    for (var i = 0; i < v.length; i++) parts.push(canonicalJson(v[i]));
+    return "[" + parts.join(",") + "]";
+  }
+  if (typeof v === "object") {
+    var keys = Object.keys(v).sort();
+    var out = [];
+    for (var k = 0; k < keys.length; k++) {
+      if (v[keys[k]] === undefined) continue;
+      out.push(JSON.stringify(keys[k]) + ":" + canonicalJson(v[keys[k]]));
+    }
+    return "{" + out.join(",") + "}";
+  }
+  return "null";
+}
+
+// A4-H3 (§17): verify a pushed distributor-accounts.json against
+// the owner public key. Returns {ok:true} or {ok:false,
+// error}. Enforcement is ENV-GATED: when the dashboard variable
+// REGISTRY_OWNER_PUBLIC_KEY is unset/empty, verification is OFF
+// and every push is accepted exactly as today (the caller must
+// check registrySignatureEnforced() first — this function is only
+// reached when the key IS configured). A forged registry pushed
+// with a leaked STATS_KEY names the attacker as a distributor
+// with HIS signing key and his sealed-box key, and the owner's
+// panel would auto-approve and seal codes to him — usable minted
+// serials. Verifying the whole-file signature (which the panel
+// already produces on every publish via _sign_file) closes that
+// path at the registry, the highest-value file (CR-1, registry
+// first). The live registry MUST be fetched and verified against
+// the pinned owner key BEFORE the dashboard variable is ever set.
+function registrySignatureEnforced(env) {
+  return !!(
+    env &&
+    typeof env.REGISTRY_OWNER_PUBLIC_KEY === "string" &&
+    env.REGISTRY_OWNER_PUBLIC_KEY.trim()
+  );
+}
+
+async function verifyRegistrySignature(env, content) {
+  var pub = (env.REGISTRY_OWNER_PUBLIC_KEY || "").trim().toLowerCase();
+  if (!HEX64.test(pub)) return { ok: false, error: "bad registry signature" };
+  if (
+    !content ||
+    typeof content !== "object" ||
+    typeof content.signature !== "string" ||
+    !HEX128.test(content.signature)
+  ) {
+    return { ok: false, error: "bad registry signature" };
+  }
+  var unsigned = {};
+  for (var k in content) {
+    if (k !== "signature") unsigned[k] = content[k];
+  }
+  var good = await ed25519Verify(
+    pub,
+    content.signature.toLowerCase(),
+    canonicalJson(unsigned)
+  );
+  if (!good) return { ok: false, error: "bad registry signature" };
+  return { ok: true };
 }
 
 // N-L3: decodeURIComponent that reports failure instead of throwing
@@ -1246,6 +1510,21 @@ async function appendActReport(kv, report) {
           alreadyThere = true;
           break;
         }
+      }
+      // A4-L8 (§17): re-check the type cap against the FRESH list
+      // before re-appending — the cap check above ran against the
+      // first (stale) read, so a concurrent filler could push the
+      // re-append over the cap by one. When the fresh list is
+      // already full, spill to overflow instead of overshooting
+      // (and report stored:false when even the spill fails).
+      // Residual, documented: the alreadyThere guard still depends
+      // on the fresh read seeing our earlier write — under KV
+      // eventual consistency a stale read misses it and the same
+      // report id can appear twice in one day's list.
+      if (!alreadyThere && freshList.length >= cap) {
+        var reSpilled = await spillActOverflow(kv, day, event, report);
+        if (!reSpilled) return { stored: false };
+        return { stored: true, overflow: true };
       }
       if (!alreadyThere) freshList.push(report);
       await kv.put(key, JSON.stringify(freshList), {
@@ -1979,52 +2258,77 @@ async function handleGenerateDelivery(request, env) {
   if (queued.distributor !== body.distributor) {
     return jsonAuth({ ok: false, error: "distributor mismatch" }, 400);
   }
-  var existingRaw = await env.STATS_KV.get(generateKey(body.request_id));
-  var version = 1;
-  var firstDeliveredAt = null;
-  if (existingRaw) {
-    try {
-      var existing = JSON.parse(existingRaw);
-      if (
-        existing &&
-        typeof existing === "object" &&
-        existing.distributor &&
-        existing.distributor !== body.distributor
-      ) {
-        return jsonAuth({ ok: false, error: "distributor mismatch" }, 400);
-      }
-      // N-L8: same-distributor re-delivery must not silently
-      // overwrite — the version + delivered_at tell the
-      // distributor the ciphertext changed.
-      if (existing && typeof existing === "object") {
-        version = (typeof existing.version === "number" ? existing.version : 1) + 1;
-        firstDeliveredAt =
-          typeof existing.first_delivered_at === "string"
-            ? existing.first_delivered_at
-            : typeof existing.received_at === "string"
-              ? existing.received_at
-              : null;
-      }
-    } catch (e) {
-      // Corrupt stored delivery: fall through and overwrite it.
-    }
-  }
   var nowIso = new Date().toISOString();
-  var delivery = {
-    request_id: body.request_id,
-    distributor: body.distributor,
-    ciphertext: body.ciphertext,
-    version: version,
-    delivered_at: nowIso,
-    first_delivered_at: firstDeliveredAt || nowIso,
-    received_at: nowIso,
-  };
-  await env.STATS_KV.put(
-    generateKey(body.request_id),
-    JSON.stringify(delivery),
-    { expirationTtl: GEN_TTL_SECONDS }
-  );
-  return jsonAuth({ ok: true, version: version });
+  // A4-L9 (§17): re-read after the put and verify the version +
+  // ciphertext actually stored are ours; retry the bump when
+  // they are not (two concurrent deliveries for the same request
+  // id used to both read N, both write N+1, and both report
+  // success while one batch's ciphertext was silently orphaned).
+  // After 3 attempts return 500 so the panel retries the
+  // delivery instead of believing an orphaned batch landed.
+  for (var attempt = 0; attempt < 3; attempt++) {
+    var existingRaw = await env.STATS_KV.get(generateKey(body.request_id));
+    var version = 1;
+    var firstDeliveredAt = null;
+    if (existingRaw) {
+      try {
+        var existing = JSON.parse(existingRaw);
+        if (
+          existing &&
+          typeof existing === "object" &&
+          existing.distributor &&
+          existing.distributor !== body.distributor
+        ) {
+          return jsonAuth({ ok: false, error: "distributor mismatch" }, 400);
+        }
+        // N-L8: same-distributor re-delivery must not silently
+        // overwrite — the version + delivered_at tell the
+        // distributor the ciphertext changed.
+        if (existing && typeof existing === "object") {
+          version = (typeof existing.version === "number" ? existing.version : 1) + 1;
+          firstDeliveredAt =
+            typeof existing.first_delivered_at === "string"
+              ? existing.first_delivered_at
+              : typeof existing.received_at === "string"
+                ? existing.received_at
+                : null;
+        }
+      } catch (e) {
+        // Corrupt stored delivery: fall through and overwrite it.
+      }
+    }
+    var delivery = {
+      request_id: body.request_id,
+      distributor: body.distributor,
+      ciphertext: body.ciphertext,
+      version: version,
+      delivered_at: nowIso,
+      first_delivered_at: firstDeliveredAt || nowIso,
+      received_at: nowIso,
+    };
+    await env.STATS_KV.put(
+      generateKey(body.request_id),
+      JSON.stringify(delivery),
+      { expirationTtl: GEN_TTL_SECONDS }
+    );
+    var storedRaw = await env.STATS_KV.get(generateKey(body.request_id));
+    var storedOk = false;
+    try {
+      var storedDelivery = JSON.parse(storedRaw);
+      storedOk =
+        !!storedDelivery &&
+        storedDelivery.version === version &&
+        storedDelivery.ciphertext === body.ciphertext;
+    } catch (e) {
+      storedOk = false;
+    }
+    if (storedOk) {
+      return jsonAuth({ ok: true, version: version });
+    }
+    // Not ours — a concurrent delivery won this round; recompute
+    // the bump from the fresh read and retry.
+  }
+  return jsonAuth({ ok: false, error: "delivery conflict" }, 500);
 }
 
 async function handleGenerateRead(request, env, requestId) {
@@ -2078,7 +2382,23 @@ async function handleGenerateRead(request, env, requestId) {
   return cachedJson(
     request,
     out,
-    etagOf("gen:" + requestId + ":" + out.version + ":" + out.delivered_at),
+    // A4-L5 (§17): the etag covers acked + acked_at too — the old
+    // etag ignored the ack flag, so a panel polling with
+    // If-None-Match got 304 after the ack landed and never learned
+    // acked:true changed. The ack key is already read above, so
+    // this costs nothing.
+    etagOf(
+      "gen:" +
+        requestId +
+        ":" +
+        out.version +
+        ":" +
+        out.delivered_at +
+        ":" +
+        (out.acked ? "1" : "0") +
+        ":" +
+        (out.acked_at || "")
+    ),
     GEN_READ_S_MAXAGE,
     false
   );
@@ -2169,6 +2489,14 @@ function hbStrCap(name) {
 // forms and the §13 object forms). Called before validation so
 // validation never rejects a beat for length.
 function truncateHeartbeatStrings(body) {
+  // A4-L4 (§17): `v` (the player version, mapped to rec.version)
+  // is truncated to 64 like every other field — a long version
+  // string used to 400 the whole beat (N-H1 principle violated
+  // for one field). validateHeartbeat's "bad v" check below stays
+  // as the backstop for a non-string v.
+  if (typeof body.v === "string" && body.v.length > 64) {
+    body.v = body.v.slice(0, 64);
+  }
   for (var i = 0; i < HB_OPT_FIELDS.length; i++) {
     var f = HB_OPT_FIELDS[i];
     if (typeof body[f] === "string" && body[f].length > hbStrCap(f)) {
@@ -2442,6 +2770,24 @@ async function handleHeartbeat(body, request, env) {
   // async); "" when IP_HASH_KEY is unset or no IP is observed.
   var beatIp = clientIp(request);
   var beatBucketHash = await ipBucketHash(env, beatIp);
+  // A4-H1 (§17): global per-IP bucket, checked BEFORE the
+  // per-device logic. The counter counts anomalous beats only
+  // (new device / fast re-beat); routine 5-min beats never touch
+  // it. When no IP is observed the bucket is skipped entirely.
+  var hbIpBucket = hbIpBucketId(env, beatIp, beatBucketHash);
+  var hbIpDay = todayUTC();
+  var hbIpMinute = hbIpMinuteNow();
+  var hbIpCounter = { count: 0, minute: "", minute_count: 0 };
+  if (hbIpBucket) {
+    hbIpCounter = await readHbIpCounter(env.STATS_KV, hbIpBucket, hbIpDay);
+    if (
+      hbIpCounter.count >= HB_IP_DAY_CAP ||
+      (hbIpCounter.minute === hbIpMinute &&
+        hbIpCounter.minute_count >= HB_IP_MIN_CAP)
+    ) {
+      return json({ ok: false, error: "rate limited" }, 429);
+    }
+  }
   var key = heartbeatKey(body.serial_hash, body.device_id);
   // H-1 (1 beat/min per device, server time) + H-16 (ignore beats
   // whose last_seen is older than the stored one). One extra read
@@ -2453,6 +2799,24 @@ async function handleHeartbeat(body, request, env) {
       stored = JSON.parse(storedRaw);
     } catch (e) {
       stored = null;
+    }
+  }
+  // A4-H1 (§17): is this beat anomalous for the per-IP bucket?
+  // No stored record = a new device's first beat (the rotation
+  // flood's unit); a stored received_at <4 min ago = a fast
+  // re-beat. A routine 5-min beat is neither and never touches
+  // the counter. Computed here, applied at the put below — a beat
+  // that 429s or goes stale below costs no write, so it must not
+  // cost a counter increment either.
+  var hbIpAnomalous = false;
+  if (hbIpBucket) {
+    if (!stored || typeof stored !== "object") {
+      hbIpAnomalous = true;
+    } else if (stored.received_at) {
+      var lastBeatMs = Date.parse(stored.received_at);
+      if (!isNaN(lastBeatMs) && Date.now() - lastBeatMs < HB_FAST_BEAT_MS) {
+        hbIpAnomalous = true;
+      }
     }
   }
   if (stored && typeof stored === "object") {
@@ -2527,7 +2891,12 @@ async function handleHeartbeat(body, request, env) {
   // F-13: remember the keyed IP bucket of this beat for the next
   // check — only when a keyed hash exists. When IP_HASH_KEY is
   // unset, NO IP-derived field is stored at all.
+  // A4-L7 (§17): a beat with no keyed hash DELETES a stored
+  // last_ip_hash — the merge above copied it in, so without the
+  // delete a record created while the key was set keeps its hash
+  // visible in /heartbeats after the key is unset or rotated.
   if (beatBucketHash) rec.last_ip_hash = beatBucketHash;
+  else delete rec.last_ip_hash;
   for (var i = 0; i < HB_OPT_FIELDS.length; i++) {
     var f = HB_OPT_FIELDS[i];
     if (typeof body[f] === "string") rec[f] = body[f];
@@ -2546,8 +2915,17 @@ async function handleHeartbeat(body, request, env) {
   }
   // §13: normalise the flat/object forms to the same flat fields.
   // last_error: string, or {message, at}.
+  // A4-L6 (§17): a new last_error that carries no `at` deletes
+  // the stored last_error_at — the same rule F-3 already applies
+  // to the null case. Otherwise error #2 ("playback stalled")
+  // would be displayed with error #1's timestamp. The delete
+  // runs ONLY when the beat carries no last_error_at of its own:
+  // a flat string sent TOGETHER with an explicit top-level
+  // last_error_at (the §13 flat form) keeps that fresh stamp —
+  // the HB_OPT_FIELDS loop above already stored it.
   if (typeof body.last_error === "string") {
     rec.last_error = body.last_error;
+    if (typeof body.last_error_at !== "string") delete rec.last_error_at;
   } else if (
     typeof body.last_error === "object" &&
     body.last_error !== null &&
@@ -2558,6 +2936,8 @@ async function handleHeartbeat(body, request, env) {
     }
     if (typeof body.last_error.at === "string") {
       rec.last_error_at = body.last_error.at;
+    } else if (typeof body.last_error_at !== "string") {
+      delete rec.last_error_at;
     }
   }
   // activation_attempts: number, or {count, last_result}.
@@ -2599,6 +2979,33 @@ async function handleHeartbeat(body, request, env) {
     if (body[nf] === null) delete rec[nf];
   }
   if (body.last_error === null) delete rec.last_error_at;
+  // A4-H1 (§17): count this beat in the per-IP bucket — ONLY
+  // when it is anomalous (new device / fast re-beat, decided
+  // above). The increment uses the counter value read at the top
+  // of this beat, so two concurrent beats can undercount by one
+  // — acceptable for a rate limit (same approximate-counter
+  // treatment as N-M8). A routine beat writes nothing here.
+  if (hbIpBucket && hbIpAnomalous) {
+    var nextMinuteCount =
+      hbIpCounter.minute === hbIpMinute
+        ? hbIpCounter.minute_count + 1
+        : 1;
+    try {
+      await env.STATS_KV.put(
+        hbIpCounterKey(hbIpBucket, hbIpDay),
+        JSON.stringify({
+          count: hbIpCounter.count + 1,
+          minute: hbIpMinute,
+          minute_count: nextMinuteCount,
+        }),
+        { expirationTtl: RL_IP_TTL }
+      );
+    } catch (e) {
+      // A counter-write failure must not fail the beat itself —
+      // the beat is telemetry, and the next beat re-reads the
+      // counter. (A failed increment only undercounts the bucket.)
+    }
+  }
   // One KV write per beat. Telemetry only — never proof of entitlement.
   await env.STATS_KV.put(key, JSON.stringify(rec), {
     expirationTtl: HB_TTL,
@@ -2668,7 +3075,10 @@ async function handleHeartbeats(request, env) {
 // source of truth; the worker never verifies signatures — the signature
 // lives inside the content and the player verifies it.
 var SYNC_NAME = /^[a-z0-9][a-z0-9_-]*\.json$/i;
-var SYNC_MAX_CONTENT_CHARS = 1000000;
+var SYNC_MAX_CONTENT_CHARS = 5000000; // A4-M3 (§17): raised 1 MB ->
+// 5 MB together with BODY_CAP_SYNC (see there). KV values support
+// 25 MB; 5 MB covers years of serials.json growth at the current
+// ~500-1,000 bytes per signed record.
 var SYNC_MAX_VERSION = 2147483647; // N-M12: versions bounded to <= 2^31
 
 // L-20 allowlist: exactly the player's LICENSE_FILES (license.js) —
@@ -2913,8 +3323,38 @@ async function putWithRetry(kv, key, value, options) {
 }
 
 async function handleSyncPush(request, env) {
+  // A4-M1 side note (§17): check header/?key= auth BEFORE parsing
+  // the body, so a wrong-key caller with malformed JSON gets 401
+  // (auth failure) instead of 400 "bad json". The body key is
+  // still honoured — if header/query auth fails, the body is
+  // parsed and syncAuthorized (which also checks body.key) runs;
+  // a malformed body at that point cannot carry a key, so it is
+  // 401, not 400. An oversized body is still refused 413 by
+  // parseJsonBody before any of this (a size guard, not a leak).
+  var headerAuth = false;
+  try {
+    var preUrl = new URL(request.url);
+    if (env.STATS_KEY && preUrl.searchParams.get("key") === env.STATS_KEY) {
+      headerAuth = true;
+    } else if (
+      env.STATS_KEY &&
+      request.headers &&
+      typeof request.headers.get === "function" &&
+      request.headers.get("X-STATS-KEY") === env.STATS_KEY
+    ) {
+      headerAuth = true;
+    }
+  } catch (e) {}
   var parsed = await parseJsonBody(request, BODY_CAP_SYNC);
   if (!parsed.ok) {
+    // A malformed body cannot carry a body key, so without
+    // header/query auth it is 401 (auth failure), not 400. An
+    // oversized body stays 413 either way — a legitimate caller
+    // with a body key and an oversized push must still see the
+    // size error, not an auth error.
+    if (!headerAuth && parsed.error === "bad json") {
+      return jsonAuth({ ok: false, error: "unauthorized" }, 401);
+    }
     return jsonAuth({ ok: false, error: parsed.error }, parsed.status);
   }
   var body = parsed.body;
@@ -2993,6 +3433,20 @@ async function handleSyncPush(request, env) {
     }
   }
   if (isDistAccts) {
+    // A4-H3 (§17): when the dashboard variable
+    // REGISTRY_OWNER_PUBLIC_KEY is configured, the pushed registry
+    // must carry a valid whole-file owner signature (panel
+    // _sign_file envelope) or the push is refused — BEFORE any
+    // write lands, registry or file. When the variable is unset
+    // the push is accepted exactly as today (env-gated, off by
+    // default); the live registry must be fetched and verified
+    // against the pinned owner key before the variable is set.
+    if (registrySignatureEnforced(env)) {
+      var sigCheck = await verifyRegistrySignature(env, body.content);
+      if (!sigCheck.ok) {
+        return jsonAuth({ ok: false, error: sigCheck.error }, 400);
+      }
+    }
     // N-M3: registry BEFORE the file — a failed push never leaves
     // a file without a registry (the old order wrote the file
     // first, so a registry-write failure left the push stuck:
@@ -3044,6 +3498,14 @@ async function handleSyncPush(request, env) {
   // times with a fresh re-read each time; KV's eventual
   // consistency can only cause a harmless extra retry (the
   // merge is idempotent), never a lost version.
+  // A4-M4 (§17): after the loop, ONE final read — if our entry
+  // is still unconfirmed, return 500 (not 200) so the panel
+  // retries. The file itself IS stored; the idempotent
+  // same-version re-push heals the vector entry. The old code
+  // returned success on this exit path, so a lost version was
+  // silent — the header's "never a lost version" claim was
+  // overstated for exactly this path.
+  var vectorConfirmed = false;
   for (var attempt = 0; attempt < 5; attempt++) {
     var vector = {};
     try {
@@ -3063,9 +3525,23 @@ async function handleSyncPush(request, env) {
     }
     try {
       var back = JSON.parse((await kv.get(SYNC_VECTOR_KEY)) || "{}");
-      if (back && back[name] === body.version) break;
+      if (back && back[name] === body.version) {
+        vectorConfirmed = true;
+        break;
+      }
     } catch (e) {}
     // Not confirmed — loop and re-merge.
+  }
+  if (!vectorConfirmed) {
+    try {
+      var finalBack = JSON.parse((await kv.get(SYNC_VECTOR_KEY)) || "{}");
+      if (finalBack && finalBack[name] === body.version) {
+        vectorConfirmed = true;
+      }
+    } catch (e) {}
+  }
+  if (!vectorConfirmed) {
+    return jsonAuth({ ok: false, error: "vector not confirmed" }, 500);
   }
   return jsonAuth({ ok: true, name: name, version: body.version });
 }
@@ -3161,6 +3637,20 @@ async function handleSyncDelete(request, env, name) {
 // distributor registry's age (N-M5), so the coordinator can verify
 // the live URL serves the new worker and the panel can surface a
 // stale registry push. Public, no secrets.
+// A4-H2 (§17): heartbeat_ip_bucket reports whether the per-IP
+// bucket is ACTIVE — true only when IP_HASH_KEY is configured in
+// the dashboard. When false, heartbeat protection is degraded
+// (per-device checks only; a forger can suppress the real device).
+// A4-H3 (§17): registry_signature_enforced reports whether
+// registry pushes are signature-verified (true only when the
+// dashboard variable REGISTRY_OWNER_PUBLIC_KEY is set).
+// A4-H1 (§17): heartbeat_ip_cap reports the bucket limits.
+// A4-L10 (§17): edge-cached s-maxage=60 + ETag — the only
+// fast-moving part is distributor_registry.age_days, which
+// changes once a day, so a 60 s staleness on a deploy check is
+// harmless. (After a fresh deploy, allow up to 60 s before the
+// new version shows at the edge.)
+var VERSION_S_MAXAGE = 60;
 async function handleVersion(request, env) {
   var reg = await getDistributorAccounts(env.STATS_KV);
   var registry = { present: false, updated_at: null, age_days: null };
@@ -3176,13 +3666,39 @@ async function handleVersion(request, env) {
       );
     }
   }
-  return json({
+  var body = {
     ok: true,
     version: WORKER_VERSION,
     build: WORKER_BUILD_DATE,
     capabilities: WORKER_CAPABILITIES,
     distributor_registry: registry,
-  });
+    heartbeat_ip_bucket: !!(
+      env &&
+      typeof env.IP_HASH_KEY === "string" &&
+      env.IP_HASH_KEY
+    ),
+    heartbeat_ip_cap: {
+      day_limit: HB_IP_DAY_CAP,
+      per_minute_limit: HB_IP_MIN_CAP,
+      counts: "anomalous beats only (new-device first beats + beats under 4 min after the same device's previous beat)",
+    },
+    registry_signature_enforced: registrySignatureEnforced(env),
+  };
+  return cachedJson(
+    request,
+    body,
+    etagOf(
+      WORKER_VERSION +
+        ":" +
+        (registry.updated_at || "") +
+        ":" +
+        (body.heartbeat_ip_bucket ? "1" : "0") +
+        ":" +
+        (body.registry_signature_enforced ? "1" : "0")
+    ),
+    VERSION_S_MAXAGE,
+    false
+  );
 }
 
 async function handleSyncFile(request, env, name) {
@@ -3193,9 +3709,34 @@ async function handleSyncFile(request, env, name) {
   // L-20: distributor-accounts.json is NOT publicly servable — it
   // carries password hashes as published today. STATS_KEY holders
   // get the as-pushed copy; everyone else gets a plain 404.
+  // A4-M1 (§17): a key that was PRESENTED but is wrong gets 401
+  // (so the panel can tell "my key is wrong" from "the file was
+  // never published" — the diagnostic the deploy-order gate needs),
+  // and 404 only when NO key was presented at all. An anonymous
+  // prober still learns nothing. Both responses are header-identical
+  // (jsonAuth style, no CORS either way) — the old code leaked the
+  // distinction through the access-control-allow-origin header.
   if (lower === DIST_ACCTS_NAME) {
     if (!authorized(request, env)) {
-      return json({ ok: false, error: "not found" }, 404);
+      var presentedKey = false;
+      try {
+        var qk = new URL(request.url).searchParams.get("key");
+        if (qk !== null && qk !== "") presentedKey = true;
+      } catch (e) {}
+      try {
+        if (
+          request.headers &&
+          typeof request.headers.get === "function" &&
+          request.headers.get("X-STATS-KEY") !== null &&
+          request.headers.get("X-STATS-KEY") !== ""
+        ) {
+          presentedKey = true;
+        }
+      } catch (e2) {}
+      if (presentedKey) {
+        return jsonAuth({ ok: false, error: "unauthorized" }, 401);
+      }
+      return jsonAuth({ ok: false, error: "not found" }, 404);
     }
     var rawAccts = await env.STATS_KV.get(syncKey(lower));
     if (!rawAccts) {
@@ -3356,7 +3897,8 @@ async function handleStats(request, env) {
   var days = parseDaysParam(url, 14, 30);
   var wantFloods = url.searchParams.get("floods") === "1";
   var kv = env.STATS_KV;
-  // N-M9: /stats is cached 15 min in KV, keyed PER days value
+  // N-M9: /stats is cached 1 hour in KV (A4-M6, §17 — was 15 min),
+  // keyed PER days value
   // (stats:cache:<days>) — the old single key cached the 30-day
   // aggregate and served it sliced, which was correct but hid the
   // cost. The uncached computation costs 1 + `days` lists + reads
@@ -3421,6 +3963,41 @@ async function handleStats(request, env) {
         return b.install + b.open - (a.install + a.open);
       });
     agg = { totals: totals, by_country: countries, by_day: byDay };
+    // A4-H1 (§17): expose the heartbeat per-IP bucket counters
+    // here (authed, cached with the aggregates) so a false
+    // positive is visible: how many IPs have anomalous beats
+    // today, the highest anomalous count, and how many IPs are
+    // at the day cap. No IP or bucket hash is exposed — counts
+    // only. Costs 1 list + 1 read per IP with a counter today
+    // (a handful), only on an uncached computation.
+    var hbIpAgg = { ips: 0, max_day_count: 0, capped_ips: 0, day_limit: HB_IP_DAY_CAP, per_minute_limit: HB_IP_MIN_CAP };
+    try {
+      var hbIpKeys = await listAll(kv, "rl:hb-ip:");
+      var todayPrefix = ":" + todayUTC();
+      for (var hi = 0; hi < hbIpKeys.length; hi++) {
+        var hk = hbIpKeys[hi].name;
+        if (hk.indexOf(todayPrefix, hk.length - todayPrefix.length) === -1) {
+          continue;
+        }
+        var hbRaw = await kv.get(hk);
+        if (!hbRaw) continue;
+        var hbObj = null;
+        try {
+          hbObj = JSON.parse(hbRaw);
+        } catch (e) {
+          continue;
+        }
+        if (!hbObj || typeof hbObj.count !== "number") continue;
+        hbIpAgg.ips++;
+        if (hbObj.count > hbIpAgg.max_day_count) {
+          hbIpAgg.max_day_count = hbObj.count;
+        }
+        if (hbObj.count >= HB_IP_DAY_CAP) hbIpAgg.capped_ips++;
+      }
+    } catch (e) {
+      // Counter aggregation must not fail the stats read.
+    }
+    agg.heartbeat_ip = hbIpAgg;
     try {
       await kv.put(cacheKey, JSON.stringify(agg), {
         expirationTtl: STATS_CACHE_TTL,
@@ -3441,6 +4018,7 @@ async function handleStats(request, env) {
     by_day: agg.by_day,
     next_cursor: nextCursor,
   };
+  if (agg.heartbeat_ip) out.heartbeat_ip = agg.heartbeat_ip;
   if (wantFloods) out.floods = await readFloods(kv);
   return jsonAuth(out);
 }
@@ -3619,6 +4197,17 @@ async function handleActivations(request, env) {
     if (dayStrs[di] <= LEGACY_CUTOFF_DATE) {
       await readKey(actDayKey(dayStrs[di]));
     }
+    // A4-M5 (§17): the flood scan is LAZY — once the page after
+    // the cursor is already full from per-type + legacy keys,
+    // break WITHOUT touching the overflow keys (the old code
+    // called floodsFor() for every day first, paying 1 list per
+    // call even when the caller never asked for floods). A quiet
+    // queue still scans (overflow entries are real queue entries
+    // and belong on the page), and ?floods=1 still gets the full
+    // list from the reuse-or-scan at the end below.
+    sortAll();
+    var earlyIdx = cursorIndex();
+    if (earlyIdx !== -1 && all.length - earlyIdx > limit) break;
     for (var oi = 0; oi < types.length; oi++) {
       if (await floodsFor(dayStrs[di], types[oi])) {
         await readKey(actOverflowKey(dayStrs[di], types[oi]));
@@ -3800,12 +4389,12 @@ async function handleActivationsAck(request, env) {
   if (!env.STATS_KEY) {
     return jsonAuth({ ok: false, error: "unauthorized" }, 401);
   }
-  var keyOk = body.key === env.STATS_KEY;
-  if (!keyOk) {
-    try {
-      keyOk = request.headers.get("X-STATS-KEY") === env.STATS_KEY;
-    } catch (e) {}
-  }
+  // A4-M2 (§17): uniform auth — ?key= is accepted here like on
+  // every other authed endpoint (authorized() covers ?key= and
+  // the X-STATS-KEY header); the body key stays accepted too.
+  // The old code checked body.key / header only, so a panel
+  // sending ?key= got a confusing 401 on ack alone.
+  var keyOk = authorized(request, env) || body.key === env.STATS_KEY;
   if (!keyOk) {
     return jsonAuth({ ok: false, error: "unauthorized" }, 401);
   }
@@ -4056,6 +4645,12 @@ export default {
         url.pathname.startsWith("/generate/") &&
         request.method === "GET"
       ) {
+        // A4-L11 (§17): GET on /generate/<id>/ack is a wrong verb
+        // on a known path — 405, not the 404 the generic read
+        // branch used to return for the phantom id "<id>/ack".
+        if (url.pathname.endsWith("/ack")) {
+          return json({ ok: false, error: "method not allowed" }, 405);
+        }
         var readId = safeDecode(url.pathname.slice("/generate/".length));
         if (!readId.ok) {
           return json({ ok: false, error: "not found" }, 404);
