@@ -1,6 +1,37 @@
 // yamen-stats — Cloudflare Worker counter for YZ Player (free tier).
-// Version: 2026-12-08 — §18 activation-request mailbox (v1.0.23 /
-// v1.2.33), build "2026-12-08-§18" (see GET /version).
+// Version: 2026-12-09 — §19 audit #6 fix batch (worker lows only),
+// build "2026-12-09-§19" (see GET /version).
+//   §19 (2026-12-09): [Worker A6-L1] + [Worker A5-L1] GET
+//     /activations/requests paginates (cursor + limit, opaque
+//     (created_at, id) cursor in the /activations N-L10 style;
+//     limit default 100, max 500; no params = first page,
+//     newest-first; next_cursor null when done) and carries a
+//     light per-IP cap of 60 authed calls/minute (429 over it —
+//     the key-check button fires this GET on every tap and the
+//     endpoint had no throttle at all; 60/min is several times
+//     above the fastest tap rate the panel can physically
+//     produce, so normal use can never 429). [Worker A5-L4] an
+//     unparseable `mac` on POST /activations/request is stored
+//     as "" instead of 400ing the whole attempt report (mac is
+//     best-effort telemetry). [Worker A5-L2] post-write dedupe
+//     sweep + a second dedupe check immediately before storing:
+//     after storing, the handler re-reads the dedupe index — if
+//     a concurrent identical request won the index, our
+//     just-stored record is deleted and the winner's id is
+//     returned (the loser consumes no rate-limit budget); this
+//     narrows the check-then-act race window from the whole
+//     request to a single KV round trip, it does not close it
+//     entirely (KV has no compare-and-swap) — a duplicate can
+//     still land if the winner's index put falls in the gap
+//     between the loser's last check and its re-read, and the
+//     panel should resolve duplicates by (device_id,
+//     serial_hash) if it ever sees two pending rows for one
+//     device. No change to serial
+//     evaluation/serving, registry-signature gating, or
+//     IP_HASH_KEY handling; no change to the POST 5/hour cap,
+//     the dedupe-before-limit ordering, header-only auth on
+//     list/resolve, the 35-day TTL, or the validation rules
+//     for device_id / serial_hash / result / ref.
 //   §18 (2026-12-08): activation-request mailbox — the player /
 //     activation page reports an activation attempt and the panel
 //     resolves it. POST /activations/request (NO auth — the player
@@ -356,7 +387,10 @@
 //       it — no I, O, 0, 1 — and the old YP-TV-XXXXXXXXXX shape is
 //       migrated away on-device, so nothing else is accepted).
 //       mac is "" (the TV web app cannot read its own MAC) or a
-//       colon MAC; result ∈ {valid, invalid, unknown} is the
+//       colon MAC; an unparseable mac is stored as "" (§19 A5-L4)
+//       instead of rejecting the report — mac is best-effort
+//       telemetry, never a reason to drop an attempt. result ∈
+//       {valid, invalid, unknown} is the
 //       PLAYER's local check outcome and is never trusted blindly
 //       (the panel re-verifies); timestamp must be a fresh ISO
 //       time (M-20 rule: ≤5 min in the future, ≤24 h old, ≤7 days
@@ -367,13 +401,23 @@
 //       actreq:d:<device_id>:<serial_hash>. A pending duplicate
 //       returns the existing id (200, no new write, no budget
 //       consumed). Rate limit: 5 NEW requests/IP/hour (429 over).
-//       Returns {ok, id, status:"pending"}.
+//       A concurrent identical request that also stores is
+//       caught by the §19 post-write sweep (the loser deletes
+//       its record and returns the winner's id). Returns
+//       {ok, id, status:"pending"}.
 //   GET /activations/requests?status=pending  (§18, X-STATS-KEY
-//                header ONLY)
+//                header ONLY; §19: paginated + per-IP capped)
 //     - {ok, requests:[{id, device_id, serial_hash, mac, result,
 //       timestamp, ref?, status, created_at[, resolved_at,
-//       reason]}]} — pending first (default status=pending;
-//       status=all lists every status). Never a plaintext serial.
+//       reason]}], next_cursor} — pending first (default
+//       status=pending; status=all lists every status), newest
+//       first. limit default 100, max 500; cursor is an opaque
+//       (created_at, id) cursor (same convention as GET
+//       /activations, N-L10); next_cursor is null when done, and
+//       a call with no cursor/limit returns the first page.
+//       A bad cursor is 400 `bad cursor`. The authed GET is
+//       capped at 60 calls/IP/minute (429 `rate limited` over
+//       it). Never a plaintext serial.
 //   POST /activations/requests/:id/resolve  {status, reason?}
 //                (§18, X-STATS-KEY header ONLY)
 //     - marks the request approved|rejected (reason optional,
@@ -484,7 +528,7 @@
 //   GET /version
 //     - Public: {ok, version, build, capabilities,
 //       distributor_registry: {present, updated_at, age_days}}.
-//       The version string is "2026-12-08-§18" (N-L1).
+//       The version string is "2026-12-09-§19" (N-L1).
 //   DELETE /sync/<name>  {key: STATS_KEY}
 //     - STATS_KEY-gated: clears a corrupt key (N-M1) — deletes
 //       lic:<name> + its vector entry (and the dist-accts registry
@@ -628,11 +672,19 @@
 //     (A4-L10), so a poll loop usually costs nothing.
 //     POST /activations/request: 2 reads + up to 3 writes for a NEW
 //     request (rate-limit counter read, dedupe read, record put,
-//     dedupe-index put, counter put); a pending duplicate is 2
-//     reads + 0 writes (dedupe hit — no budget consumed).
-//     GET /activations/requests: 1 list + 1 read per stored request
-//     on the page (the mailbox is small — one record per pending
-//     activation). POST /activations/requests/:id/resolve: 1 read
+//     dedupe-index put, counter put), plus up to 2 reads for the
+//     §19 post-write dedupe sweep (index re-read, winner-record
+//     read on a race) and 1 delete when the sweep finds a winner;
+//     a pending duplicate is 2 reads + 0 writes (dedupe hit — no
+//     budget consumed).
+//     GET /activations/requests: 1 list per 1,000 stored keys +
+//     1 read per stored request (the mailbox keys end in random
+//     UUIDs, so KV list order carries no time order — a correct
+//     newest-first page needs the whole mailbox scanned; the
+//     mailbox is bounded by the 5/hour/IP POST cap and the list
+//     itself is capped at 60/min/IP, §19 A6-L1/A5-L1) + 1
+//     counter write for the per-IP cap. POST
+//     /activations/requests/:id/resolve: 1 read
 //     + 1 write + 1 delete (record put + dedupe-index delete).
 // The binding constraint is KV WRITES: a heartbeat every 5 min is
 // 288 writes/day/device, so the free tier covers ~3 devices on
@@ -679,8 +731,8 @@ function totKey(event, cc) {
 }
 
 // --- Build version (N-L1) ---------------------------------------------------
-var WORKER_VERSION = "2026-12-08-§18";
-var WORKER_BUILD_DATE = "2026-12-08";
+var WORKER_VERSION = "2026-12-09-§19";
+var WORKER_BUILD_DATE = "2026-12-09";
 var WORKER_CAPABILITIES = [
   "signed-generate",
   "length-prefixed-canonical",
@@ -736,6 +788,19 @@ var BODY_CAP_ACTREQ = 8192; // 8 KB (§18: activation-request bodies
 var ACTREQ_IP_HOUR_CAP = 5; // §18: max NEW activation requests
 // per IP per UTC hour (see the §18 header note for why there is
 // no separate per-minute bucket).
+var ACTREQ_LIST_IP_MIN_CAP = 60; // §19 (A6-L1): max AUTHED GET
+// /activations/requests calls per IP per UTC minute. The panel's
+// key-check button fires this GET on every tap and the endpoint
+// had no throttle at all. 60/min is several times above the
+// fastest tap rate the panel can physically produce (one tap =
+// one call, in-flight deduped, each call a network round trip of
+// hundreds of ms — even hammering the button cannot exceed
+// ~10-20 calls/min), so normal panel use can never 429; a
+// scripted loop is bounded to 60 lists/min/IP. The cap counts
+// authed calls only (401s and 400s consume nothing) and is
+// skipped when no IP is observed, like the POST cap.
+var ACTREQ_LIST_IP_TTL = 120; // §19: minute-bucket counter TTL
+// (seconds) — covers the UTC minute boundary.
 var ACTREQ_REASON_MAX = 500; // §18: resolve reason truncation
 var GEN_READ_S_MAXAGE = 60; // N-L8: edge cache for GET /generate/<id>
 var SYNC_S_MAXAGE = 15; // F-5: edge cache for GET /sync(+/<name>), raised
@@ -3768,6 +3833,10 @@ async function handleVersion(request, env) {
       per_minute_limit: HB_IP_MIN_CAP,
       counts: "anomalous beats only (new-device first beats + beats under 4 min after the same device's previous beat)",
     },
+    actreq_list_ip_cap: {
+      per_minute_limit: ACTREQ_LIST_IP_MIN_CAP,
+      counts: "authed GET /activations/requests calls only",
+    },
     registry_signature_enforced: registrySignatureEnforced(env),
   };
   return cachedJson(
@@ -4714,13 +4783,9 @@ function validateActivationRequest(body) {
   ) {
     return "bad serial_hash";
   }
-  if (
-    body.mac !== undefined &&
-    (typeof body.mac !== "string" ||
-      (body.mac !== "" && !ACTREQ_MAC.test(body.mac)))
-  ) {
-    return "bad mac";
-  }
+  // A5-L4 (§19): mac is best-effort telemetry, never a reason to
+  // drop the report — an unparseable mac is stored as "" (see
+  // handleActivationRequest). No 400 here for mac at all.
   if (typeof body.result !== "string" || !ACTREQ_RESULTS[body.result]) {
     return "bad result";
   }
@@ -4746,6 +4811,26 @@ function actreqHourNow() {
   return new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH (UTC)
 }
 
+// A5-L2 (§19): the pending record a dedupe index points at, or
+// null when the index is absent, stale, unparseable, or resolved.
+// Used before the rate-limit check (a retry must never 429),
+// immediately before storing (a concurrent identical request
+// may have landed while this one was in the rate-limit read),
+// and by the post-write sweep below. A KV read failure
+// propagates (500, as before) except in the sweep, where the
+// caller treats a failed re-read as "no winner seen".
+async function dedupePendingRecord(kv, dedupeKey) {
+  var id = await kv.get(dedupeKey);
+  if (!id) return null;
+  var raw = await kv.get(actreqRecordKey(id));
+  if (!raw) return null;
+  try {
+    var rec = JSON.parse(raw);
+    if (rec && rec.status === "pending") return rec;
+  } catch (e) {}
+  return null;
+}
+
 async function handleActivationRequest(request, env) {
   var parsed = await parseJsonBody(request, BODY_CAP_ACTREQ);
   if (!parsed.ok) {
@@ -4763,20 +4848,12 @@ async function handleActivationRequest(request, env) {
   // IP has already used its hourly budget — a repeat is free
   // (no write, no budget consumed) and must never 429.
   var dedupeKey = actreqDedupeKey(body.device_id, body.serial_hash);
-  var existingId = await kv.get(dedupeKey);
-  if (existingId) {
-    var existingRaw = await kv.get(actreqRecordKey(existingId));
-    if (existingRaw) {
-      try {
-        var existing = JSON.parse(existingRaw);
-        if (existing && existing.status === "pending") {
-          return json({ ok: true, id: existing.id, status: "pending" });
-        }
-      } catch (e) {}
-    }
-    // Stale index (record gone, or resolved without the index
-    // delete landing) — fall through and store a fresh request.
+  var existing = await dedupePendingRecord(kv, dedupeKey);
+  if (existing) {
+    return json({ ok: true, id: existing.id, status: "pending" });
   }
+  // Stale index (record gone, or resolved without the index
+  // delete landing) — fall through and store a fresh request.
   // Rate limit: NEW requests only, per IP per UTC hour.
   var ip = clientIp(request);
   var bucketHash = ip ? await ipBucketHash(env, ip) : "";
@@ -4790,12 +4867,26 @@ async function handleActivationRequest(request, env) {
       return json({ ok: false, error: "rate limited" }, 429);
     }
   }
+  // A5-L2 (§19): check once more immediately before storing — a
+  // concurrent identical request may have landed while this one
+  // was in the rate-limit read. Same rule as the pre-check: a
+  // pending record wins, a stale index falls through.
+  var late = await dedupePendingRecord(kv, dedupeKey);
+  if (late) {
+    return json({ ok: true, id: late.id, status: "pending" });
+  }
   var now = new Date().toISOString();
   var rec = {
     id: newActivationRequestId(),
     device_id: body.device_id,
     serial_hash: body.serial_hash,
-    mac: typeof body.mac === "string" ? body.mac : "",
+    // A5-L4 (§19): store a real colon MAC or "", never garbage —
+    // an unparseable mac lands as "" instead of 400ing the report.
+    mac:
+      typeof body.mac === "string" &&
+      (body.mac === "" || ACTREQ_MAC.test(body.mac))
+        ? body.mac
+        : "",
     result: body.result,
     timestamp: body.timestamp,
     status: "pending",
@@ -4806,6 +4897,35 @@ async function handleActivationRequest(request, env) {
     expirationTtl: ACT_TTL,
   });
   await kv.put(dedupeKey, rec.id, { expirationTtl: ACT_TTL });
+  // A5-L2 (§19): post-write dedupe sweep. Two concurrent identical
+  // requests can both pass the checks above and both store; the
+  // loser must not leave an orphan pending record behind.
+  // Re-read the index we just wrote: if it now points at a
+  // different pending record, that request won — delete our
+  // just-stored record and return the winner's id. The loser
+  // consumes NO rate-limit budget (the counter put below runs
+  // only for the winner). If the index is gone or points at a
+  // stale record, re-point it at our live record. Residual: KV
+  // has no compare-and-swap, so a duplicate can still land if
+  // the winner's index put falls in the gap between the loser's
+  // last check and its re-read (one KV round trip) — the panel
+  // should resolve duplicates by (device_id, serial_hash) if
+  // it ever sees two pending rows for one device.
+  var winner = null;
+  try {
+    winner = await dedupePendingRecord(kv, dedupeKey);
+  } catch (e) {}
+  if (winner && winner.id !== rec.id) {
+    try {
+      await kv.delete(actreqRecordKey(rec.id));
+    } catch (e) {}
+    return json({ ok: true, id: winner.id, status: "pending" });
+  }
+  if (!winner) {
+    try {
+      await kv.put(dedupeKey, rec.id, { expirationTtl: ACT_TTL });
+    } catch (e) {}
+  }
   if (rlKey) {
     await kv.put(rlKey, String(rlUsed + 1), { expirationTtl: 7200 });
   }
@@ -4826,33 +4946,106 @@ async function handleActivationRequestsList(request, env) {
   ) {
     return jsonAuth({ ok: false, error: "bad status" }, 400);
   }
-  var kv = env.STATS_KV;
-  // The mailbox is small (one record per pending activation, and
-  // the 5/hour/IP rate limit bounds growth), so one list page of
-  // 1,000 records covers it; records are filtered + sorted
-  // newest-first in code.
-  var page = await kv.list({ prefix: "actreq:r:", limit: 1000 });
-  var out = [];
-  var keys = (page && page.keys) || [];
-  for (var i = 0; i < keys.length; i++) {
-    var raw = await kv.get(keys[i].name);
-    if (!raw) continue;
-    var rec;
-    try {
-      rec = JSON.parse(raw);
-    } catch (e) {
-      continue;
-    }
-    if (!rec || typeof rec !== "object" || !rec.id) continue;
-    if (status !== "all" && rec.status !== status) continue;
-    out.push(rec);
+  // A5-L1 (§19): cursor + limit pagination, same convention as
+  // GET /activations (N-L10) — limit default 100, max 500; the
+  // cursor is an opaque (created_at, id) pair; a call with no
+  // cursor/limit returns the first page, newest first.
+  var limitRaw = parseInt(url.searchParams.get("limit") || "", 10);
+  var limit = isNaN(limitRaw) || limitRaw < 1 ? 100 : Math.min(limitRaw, 500);
+  var cursorRaw = url.searchParams.get("cursor") || "";
+  var cursor = decodeActCursor(cursorRaw);
+  if (cursor && cursor.bad) {
+    return jsonAuth({ ok: false, error: "bad cursor" }, 400);
   }
-  out.sort(function (a, b) {
+  var kv = env.STATS_KV;
+  // A6-L1 (§19): light per-IP cap on the authed GET — the
+  // key-check button fires this endpoint on every tap and it
+  // had no throttle at all. Auth failures and bad params above
+  // consume nothing; the cap counts authed calls only and is
+  // skipped when no IP is observed, like the POST cap. The
+  // counter write is best-effort: a failed counter write must
+  // never fail the read itself.
+  var ip = clientIp(request);
+  var bucketHash = ip ? await ipBucketHash(env, ip) : "";
+  var bucket = bucketHash ? "h:" + bucketHash : ip ? "ip:" + ip : "";
+  if (bucket) {
+    var minute = new Date().toISOString().slice(0, 16); // YYYY-MM-DDTHH:MM (UTC)
+    var listRlKey = "rl:actreq-list:" + bucket + ":" + minute;
+    var listUsed = parseInt((await kv.get(listRlKey)) || "0", 10) || 0;
+    if (listUsed >= ACTREQ_LIST_IP_MIN_CAP) {
+      return jsonAuth({ ok: false, error: "rate limited" }, 429);
+    }
+    try {
+      await kv.put(listRlKey, String(listUsed + 1), {
+        expirationTtl: ACTREQ_LIST_IP_TTL,
+      });
+    } catch (e) {}
+  }
+  // The mailbox keys end in random UUIDs, so KV list order
+  // carries no time order — a correct newest-first page needs
+  // the whole mailbox scanned (one list per 1,000 keys + one
+  // read per stored record). The old code did the same scan
+  // but kept only an arbitrary 1,000-record subset and returned
+  // it all in one unbounded response; the scan now walks every
+  // KV page and the response is bounded to `limit` with a
+  // cursor, so no pending request is invisible past 1,000
+  // records and no call returns an unbounded body.
+  var all = [];
+  var listCursor = undefined;
+  for (;;) {
+    var page = await kv.list({
+      prefix: "actreq:r:",
+      limit: 1000,
+      cursor: listCursor,
+    });
+    var keys = (page && page.keys) || [];
+    for (var i = 0; i < keys.length; i++) {
+      var raw = await kv.get(keys[i].name);
+      if (!raw) continue;
+      var rec;
+      try {
+        rec = JSON.parse(raw);
+      } catch (e) {
+        continue;
+      }
+      if (!rec || typeof rec !== "object" || !rec.id) continue;
+      if (status !== "all" && rec.status !== status) continue;
+      all.push(rec);
+    }
+    if (!page || page.list_complete || !page.cursor) break;
+    listCursor = page.cursor;
+  }
+  all.sort(function (a, b) {
     if (a.created_at < b.created_at) return 1;
     if (a.created_at > b.created_at) return -1;
+    if (a.id < b.id) return 1;
+    if (a.id > b.id) return -1;
     return 0;
   });
-  return jsonAuth({ ok: true, requests: out });
+  // The next page starts strictly after the cursor entry in the
+  // newest-first order (created_at desc, id desc) — so a record
+  // created between pages sorts before the cursor and is never
+  // returned twice or skipped.
+  var start = 0;
+  if (cursor) {
+    while (start < all.length) {
+      var entry = all[start];
+      if (
+        entry.created_at < cursor.r ||
+        (entry.created_at === cursor.r && entry.id < cursor.i)
+      ) {
+        break;
+      }
+      start++;
+    }
+  }
+  var out = all.slice(start, start + limit);
+  var nextCursor = null;
+  if (start + limit < all.length && out.length > 0) {
+    var last = out[out.length - 1];
+    nextCursor = encodeActCursor(last.created_at, last.id);
+  }
+  return jsonAuth({ ok: true, requests: out, next_cursor: nextCursor });
 }
 
 async function handleActivationRequestResolve(request, env, id) {
