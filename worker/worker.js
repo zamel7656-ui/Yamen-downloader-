@@ -1,6 +1,40 @@
 // yamen-stats — Cloudflare Worker counter for YZ Player (free tier).
-// Version: 2026-12-08 — §17 audit hardening (v1.0.21), build
-// "2026-12-08-§17" (see GET /version).
+// Version: 2026-12-08 — §18 activation-request mailbox (v1.0.23 /
+// v1.2.33), build "2026-12-08-§18" (see GET /version).
+//   §18 (2026-12-08): activation-request mailbox — the player /
+//     activation page reports an activation attempt and the panel
+//     resolves it. POST /activations/request (NO auth — the player
+//     has no key) accepts {device_id, serial_hash, mac, result,
+//     timestamp, ref?}; the serial_hash arrives READY (SHA-256 of
+//     the normalised serial, computed by the player) — the worker
+//     NEVER sees, hashes, logs, or stores a plaintext serial, and
+//     a body carrying a `serial` field is refused 400. Stored:
+//     {id (UUID), device_id, serial_hash, mac, result, timestamp,
+//     ref?, status:"pending", created_at} under actreq:r:<id> with
+//     a dedupe index actreq:d:<device_id>:<serial_hash> (35-day
+//     TTL, ACT_TTL); a repeat of a pending (device_id,
+//     serial_hash) returns the existing id with 200 and consumes
+//     no rate-limit budget. Rate limit: 5 NEW requests per IP per
+//     hour (ACTREQ_IP_HOUR_CAP); no separate per-minute bucket —
+//     the hour cap already bounds any burst to 5 new requests
+//     (each costs 2 writes + 1 counter write), and a minute cap
+//     would only add false positives when a household powers on
+//     2-3 TVs at once plus an extra counter write per request.
+//     The bucket is the §17 HMAC bucket when IP_HASH_KEY is set,
+//     else the raw IP (parental style); with no IP observed the
+//     limit is skipped. GET /activations/requests?status=pending
+//     and POST /activations/requests/:id/resolve are X-STATS-KEY
+//     HEADER ONLY (no ?key=, no body key — the fixed contract);
+//     resolve marks approved/rejected (optional Arabic reason,
+//     truncated to 500 chars), deletes the dedupe index so the
+//     same device may request again, and is idempotent —
+//     re-resolving returns the stored resolution unchanged. The
+//     worker does NO serial-existence verification and NO signing:
+//     it is the mailbox + status tracker; the panel verifies
+//     (exists/valid/expired/suspended/banned/revoked/device-count)
+//     and signs + publishes the activation record. No change to
+//     serial evaluation/serving, registry-signature gating, or
+//     IP_HASH_KEY handling.
 //   §17 (2026-12-08, fourth audit): A4-H1 global per-IP heartbeat
 //     bucket — anomalous beats only (a new device's first beat, or
 //     a beat <4 min after the same device's previous beat) are
@@ -310,6 +344,43 @@
 //       report: appended to the per-day, per-type queue key
 //       act:<YYYY-MM-DD>:activate (capped at 500 entries; overflow
 //       spills to act-overflow:<YYYY-MM-DD>:activate, 35-day TTL).
+//   POST /activations/request  {device_id, serial_hash, mac, result,
+//                timestamp, ref?}  (§18, NO auth)
+//     - activation-request mailbox: the player / activation page
+//       asks the panel to verify + activate. serial_hash arrives
+//       READY (SHA-256 of the normalised serial, lowercase hex) —
+//       the worker never sees a plaintext serial; a body with a
+//       `serial` field is refused 400. device_id must be
+//       TV-[A-Z0-9]{6} (the only player shape; license.js
+//       isTvDeviceCode emits the unambiguous-alphabet subset of
+//       it — no I, O, 0, 1 — and the old YP-TV-XXXXXXXXXX shape is
+//       migrated away on-device, so nothing else is accepted).
+//       mac is "" (the TV web app cannot read its own MAC) or a
+//       colon MAC; result ∈ {valid, invalid, unknown} is the
+//       PLAYER's local check outcome and is never trusted blindly
+//       (the panel re-verifies); timestamp must be a fresh ISO
+//       time (M-20 rule: ≤5 min in the future, ≤24 h old, ≤7 days
+//       when queued:true); ref, when present, is YAM-\d{6}.
+//       Stored as actreq:r:<uuid> {id, device_id, serial_hash,
+//       mac, result, timestamp, ref?, status:"pending",
+//       created_at}, 35-day TTL, plus dedupe index
+//       actreq:d:<device_id>:<serial_hash>. A pending duplicate
+//       returns the existing id (200, no new write, no budget
+//       consumed). Rate limit: 5 NEW requests/IP/hour (429 over).
+//       Returns {ok, id, status:"pending"}.
+//   GET /activations/requests?status=pending  (§18, X-STATS-KEY
+//                header ONLY)
+//     - {ok, requests:[{id, device_id, serial_hash, mac, result,
+//       timestamp, ref?, status, created_at[, resolved_at,
+//       reason]}]} — pending first (default status=pending;
+//       status=all lists every status). Never a plaintext serial.
+//   POST /activations/requests/:id/resolve  {status, reason?}
+//                (§18, X-STATS-KEY header ONLY)
+//     - marks the request approved|rejected (reason optional,
+//       Arabic, truncated to 500 chars); leaves the pending queue
+//       and frees the dedupe index. 404 on unknown id; 400 on a
+//       bad status. Re-resolving returns the stored resolution
+//       unchanged (idempotent). Returns {ok, id, status}.
 //   GET /stats?key=STATS_KEY[&limit=&cursor=&days=&floods=1]
 //     - {totals, by_country, by_day[, floods]} for the admin panel.
 //       Computed aggregates are cached 1 hour in KV (A4-M6, §17)
@@ -413,7 +484,7 @@
 //   GET /version
 //     - Public: {ok, version, build, capabilities,
 //       distributor_registry: {present, updated_at, age_days}}.
-//       The version string is "2026-12-08-§17" (N-L1).
+//       The version string is "2026-12-08-§18" (N-L1).
 //   DELETE /sync/<name>  {key: STATS_KEY}
 //     - STATS_KEY-gated: clears a corrupt key (N-M1) — deletes
 //       lic:<name> + its vector entry (and the dist-accts registry
@@ -555,6 +626,14 @@
 //     (rate-limit counters) + 1 write for the rules.
 //     GET /version: 1 read (registry age); edge-cached s-maxage=60
 //     (A4-L10), so a poll loop usually costs nothing.
+//     POST /activations/request: 2 reads + up to 3 writes for a NEW
+//     request (rate-limit counter read, dedupe read, record put,
+//     dedupe-index put, counter put); a pending duplicate is 2
+//     reads + 0 writes (dedupe hit — no budget consumed).
+//     GET /activations/requests: 1 list + 1 read per stored request
+//     on the page (the mailbox is small — one record per pending
+//     activation). POST /activations/requests/:id/resolve: 1 read
+//     + 1 write + 1 delete (record put + dedupe-index delete).
 // The binding constraint is KV WRITES: a heartbeat every 5 min is
 // 288 writes/day/device, so the free tier covers ~3 devices on
 // heartbeats alone (install/open counters alone would cover ~300
@@ -600,7 +679,7 @@ function totKey(event, cc) {
 }
 
 // --- Build version (N-L1) ---------------------------------------------------
-var WORKER_VERSION = "2026-12-08-§17";
+var WORKER_VERSION = "2026-12-08-§18";
 var WORKER_BUILD_DATE = "2026-12-08";
 var WORKER_CAPABILITIES = [
   "signed-generate",
@@ -617,6 +696,7 @@ var WORKER_CAPABILITIES = [
   "parental-rate-limit",
   "heartbeat-ip-cap",
   "registry-signature-gated",
+  "activation-requests",
 ];
 
 // --- TTLs (M-25; seconds) --------------------------------------------------
@@ -651,6 +731,12 @@ var BODY_CAP_GENERATE = 16384; // 16 KB
 var BODY_CAP_GENERATE = 16384; // 16 KB
 var BODY_CAP_PARENTAL = 65536; // 64 KB
 var BODY_CAP_ACK = 65536; // 64 KB (500 ids x ~40 chars + overhead)
+var BODY_CAP_ACTREQ = 8192; // 8 KB (§18: activation-request bodies
+// are ~200 bytes; the cap is a flood guard, not a real limit)
+var ACTREQ_IP_HOUR_CAP = 5; // §18: max NEW activation requests
+// per IP per UTC hour (see the §18 header note for why there is
+// no separate per-minute bucket).
+var ACTREQ_REASON_MAX = 500; // §18: resolve reason truncation
 var GEN_READ_S_MAXAGE = 60; // N-L8: edge cache for GET /generate/<id>
 var SYNC_S_MAXAGE = 15; // F-5: edge cache for GET /sync(+/<name>), raised
 // from 10 (a 10 s TTL never helps a 15 s poller). Trade-off: a
@@ -4571,6 +4657,255 @@ async function handleActivationsAck(request, env) {
   return jsonAuth({ ok: true, acked: acked });
 }
 
+// --- Activation-request mailbox (§18) --------------------------------------
+// The fixed API contract (panel v1.0.23 + player v1.2.33 implement
+// against the same contract): the worker is the mailbox + status
+// tracker only — no serial verification, no signing.
+var ACTREQ_DEVICE_ID = /^TV-[A-Z0-9]{6}$/;
+var ACTREQ_SERIAL_HASH = /^[0-9a-f]{64}$/; // lowercase hex only —
+// the player's sha256 hex is lowercase; an uppercase hash is a
+// different string and is refused rather than silently accepted.
+var ACTREQ_MAC = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
+var ACTREQ_REF = /^YAM-\d{6}$/;
+var ACTREQ_RESULTS = { valid: true, invalid: true, unknown: true };
+
+function actreqRecordKey(id) {
+  return "actreq:r:" + id;
+}
+function actreqDedupeKey(deviceId, serialHash) {
+  return "actreq:d:" + deviceId + ":" + serialHash;
+}
+
+function newActivationRequestId() {
+  try {
+    if (typeof crypto !== "undefined" && crypto.randomUUID) {
+      return crypto.randomUUID();
+    }
+  } catch (e) {}
+  return newReportId();
+}
+
+// X-STATS-KEY header ONLY — the §18 contract deliberately does NOT
+// accept ?key= or a body key here (unlike authorized(), which keeps
+// ?key= for the older endpoints during migration). A panel sending
+// the key any other way gets 401.
+function headerAuthorized(request, env) {
+  if (!env.STATS_KEY) return false;
+  try {
+    return request.headers.get("X-STATS-KEY") === env.STATS_KEY;
+  } catch (e) {
+    return false;
+  }
+}
+
+function validateActivationRequest(body) {
+  // A plaintext serial must never enter this flow — the hash
+  // arrives ready. Refuse it outright instead of ignoring it.
+  if (body.serial !== undefined) return "bad serial";
+  if (
+    typeof body.device_id !== "string" ||
+    !ACTREQ_DEVICE_ID.test(body.device_id)
+  ) {
+    return "bad device_id";
+  }
+  if (
+    typeof body.serial_hash !== "string" ||
+    !ACTREQ_SERIAL_HASH.test(body.serial_hash)
+  ) {
+    return "bad serial_hash";
+  }
+  if (
+    body.mac !== undefined &&
+    (typeof body.mac !== "string" ||
+      (body.mac !== "" && !ACTREQ_MAC.test(body.mac)))
+  ) {
+    return "bad mac";
+  }
+  if (typeof body.result !== "string" || !ACTREQ_RESULTS[body.result]) {
+    return "bad result";
+  }
+  if (
+    typeof body.timestamp !== "string" ||
+    !ISO_PREFIX.test(body.timestamp) ||
+    isNaN(Date.parse(body.timestamp))
+  ) {
+    return "bad timestamp";
+  }
+  var fresh = timestampFreshness(body);
+  if (fresh) return fresh;
+  if (
+    body.ref !== undefined &&
+    (typeof body.ref !== "string" || !ACTREQ_REF.test(body.ref))
+  ) {
+    return "bad ref";
+  }
+  return null;
+}
+
+function actreqHourNow() {
+  return new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH (UTC)
+}
+
+async function handleActivationRequest(request, env) {
+  var parsed = await parseJsonBody(request, BODY_CAP_ACTREQ);
+  if (!parsed.ok) {
+    return json({ ok: false, error: parsed.error }, parsed.status);
+  }
+  var body = parsed.body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json({ ok: false, error: "bad json" }, 400);
+  }
+  var err = validateActivationRequest(body);
+  if (err) return json({ ok: false, error: err }, 400);
+  var kv = env.STATS_KV;
+  // Dedupe FIRST, before the rate-limit check: a player retrying
+  // a pending request must get its existing id back even when the
+  // IP has already used its hourly budget — a repeat is free
+  // (no write, no budget consumed) and must never 429.
+  var dedupeKey = actreqDedupeKey(body.device_id, body.serial_hash);
+  var existingId = await kv.get(dedupeKey);
+  if (existingId) {
+    var existingRaw = await kv.get(actreqRecordKey(existingId));
+    if (existingRaw) {
+      try {
+        var existing = JSON.parse(existingRaw);
+        if (existing && existing.status === "pending") {
+          return json({ ok: true, id: existing.id, status: "pending" });
+        }
+      } catch (e) {}
+    }
+    // Stale index (record gone, or resolved without the index
+    // delete landing) — fall through and store a fresh request.
+  }
+  // Rate limit: NEW requests only, per IP per UTC hour.
+  var ip = clientIp(request);
+  var bucketHash = ip ? await ipBucketHash(env, ip) : "";
+  var bucket = bucketHash ? "h:" + bucketHash : ip ? "ip:" + ip : "";
+  var hour = actreqHourNow();
+  var rlKey = bucket ? "rl:actreq:" + bucket + ":" + hour : null;
+  var rlUsed = 0;
+  if (rlKey) {
+    rlUsed = parseInt((await kv.get(rlKey)) || "0", 10) || 0;
+    if (rlUsed >= ACTREQ_IP_HOUR_CAP) {
+      return json({ ok: false, error: "rate limited" }, 429);
+    }
+  }
+  var now = new Date().toISOString();
+  var rec = {
+    id: newActivationRequestId(),
+    device_id: body.device_id,
+    serial_hash: body.serial_hash,
+    mac: typeof body.mac === "string" ? body.mac : "",
+    result: body.result,
+    timestamp: body.timestamp,
+    status: "pending",
+    created_at: now,
+  };
+  if (typeof body.ref === "string") rec.ref = body.ref;
+  await kv.put(actreqRecordKey(rec.id), JSON.stringify(rec), {
+    expirationTtl: ACT_TTL,
+  });
+  await kv.put(dedupeKey, rec.id, { expirationTtl: ACT_TTL });
+  if (rlKey) {
+    await kv.put(rlKey, String(rlUsed + 1), { expirationTtl: 7200 });
+  }
+  return json({ ok: true, id: rec.id, status: "pending" });
+}
+
+async function handleActivationRequestsList(request, env) {
+  if (!headerAuthorized(request, env)) {
+    return jsonAuth({ ok: false, error: "unauthorized" }, 401);
+  }
+  var url = new URL(request.url);
+  var status = url.searchParams.get("status") || "pending";
+  if (
+    status !== "pending" &&
+    status !== "approved" &&
+    status !== "rejected" &&
+    status !== "all"
+  ) {
+    return jsonAuth({ ok: false, error: "bad status" }, 400);
+  }
+  var kv = env.STATS_KV;
+  // The mailbox is small (one record per pending activation, and
+  // the 5/hour/IP rate limit bounds growth), so one list page of
+  // 1,000 records covers it; records are filtered + sorted
+  // newest-first in code.
+  var page = await kv.list({ prefix: "actreq:r:", limit: 1000 });
+  var out = [];
+  var keys = (page && page.keys) || [];
+  for (var i = 0; i < keys.length; i++) {
+    var raw = await kv.get(keys[i].name);
+    if (!raw) continue;
+    var rec;
+    try {
+      rec = JSON.parse(raw);
+    } catch (e) {
+      continue;
+    }
+    if (!rec || typeof rec !== "object" || !rec.id) continue;
+    if (status !== "all" && rec.status !== status) continue;
+    out.push(rec);
+  }
+  out.sort(function (a, b) {
+    if (a.created_at < b.created_at) return 1;
+    if (a.created_at > b.created_at) return -1;
+    return 0;
+  });
+  return jsonAuth({ ok: true, requests: out });
+}
+
+async function handleActivationRequestResolve(request, env, id) {
+  if (!headerAuthorized(request, env)) {
+    return jsonAuth({ ok: false, error: "unauthorized" }, 401);
+  }
+  var parsed = await parseJsonBody(request, BODY_CAP_ACTREQ);
+  if (!parsed.ok) {
+    return jsonAuth({ ok: false, error: parsed.error }, parsed.status);
+  }
+  var body = parsed.body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return jsonAuth({ ok: false, error: "bad json" }, 400);
+  }
+  if (body.status !== "approved" && body.status !== "rejected") {
+    return jsonAuth({ ok: false, error: "bad status" }, 400);
+  }
+  if (body.reason !== undefined && typeof body.reason !== "string") {
+    return jsonAuth({ ok: false, error: "bad reason" }, 400);
+  }
+  var kv = env.STATS_KV;
+  var raw = await kv.get(actreqRecordKey(id));
+  if (!raw) {
+    return jsonAuth({ ok: false, error: "not found" }, 404);
+  }
+  var rec;
+  try {
+    rec = JSON.parse(raw);
+  } catch (e) {
+    return jsonAuth({ ok: false, error: "not found" }, 404);
+  }
+  if (!rec || typeof rec !== "object") {
+    return jsonAuth({ ok: false, error: "not found" }, 404);
+  }
+  // Idempotent: a re-resolve returns the stored resolution
+  // unchanged instead of flipping the outcome.
+  if (rec.status === "approved" || rec.status === "rejected") {
+    return jsonAuth({ ok: true, id: rec.id, status: rec.status });
+  }
+  rec.status = body.status;
+  rec.resolved_at = new Date().toISOString();
+  if (typeof body.reason === "string" && body.reason) {
+    rec.reason = body.reason.slice(0, ACTREQ_REASON_MAX);
+  }
+  await kv.put(actreqRecordKey(rec.id), JSON.stringify(rec), {
+    expirationTtl: ACT_TTL,
+  });
+  try {
+    await kv.delete(actreqDedupeKey(rec.device_id, rec.serial_hash));
+  } catch (e) {}
+  return jsonAuth({ ok: true, id: rec.id, status: rec.status });
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -4624,6 +4959,32 @@ export default {
       }
       if (url.pathname === "/activations/ack" && request.method === "POST") {
         return await handleActivationsAck(request, env);
+      }
+      if (url.pathname === "/activations/request" && request.method === "POST") {
+        return await handleActivationRequest(request, env);
+      }
+      if (url.pathname === "/activations/requests" && request.method === "GET") {
+        return await handleActivationRequestsList(request, env);
+      }
+      if (
+        url.pathname.startsWith("/activations/requests/") &&
+        request.method === "POST" &&
+        url.pathname.endsWith("/resolve")
+      ) {
+        var resolveId = safeDecode(
+          url.pathname.slice(
+            "/activations/requests/".length,
+            -"/resolve".length
+          )
+        );
+        if (!resolveId.ok || !resolveId.value) {
+          return jsonAuth({ ok: false, error: "not found" }, 404);
+        }
+        return await handleActivationRequestResolve(
+          request,
+          env,
+          resolveId.value
+        );
       }
       if (url.pathname === "/generate" && request.method === "POST") {
         return await handleGenerateDelivery(request, env);
@@ -4683,6 +5044,8 @@ function isKnownPath(pathname) {
     pathname === "/ping" ||
     pathname === "/stats" ||
     pathname === "/activations" ||
+    pathname === "/activations/request" ||
+    pathname === "/activations/requests" ||
     pathname === "/heartbeats" ||
     pathname === "/sync" ||
     pathname === "/version" ||
@@ -4692,7 +5055,7 @@ function isKnownPath(pathname) {
   ) {
     return true;
   }
-  if (pathname.startsWith("/sync/") || pathname.startsWith("/generate/")) {
+  if (pathname.startsWith("/sync/") || pathname.startsWith("/generate/") || pathname.startsWith("/activations/requests/")) {
     return true;
   }
   return false;
