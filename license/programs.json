@@ -1,41 +1,11 @@
 {
   "programs": {
-    "mobile": {
-      "killed": false,
-      "reason": "",
-      "status": "building",
-      "updated": "2026-11-26"
-    },
-    "mobile_admin": {
-      "killed": false,
-      "reason": "",
-      "status": "building",
-      "updated": "2026-11-26"
-    },
-    "pc": {
-      "killed": false,
-      "reason": "",
-      "status": "ready",
-      "updated": "2026-11-26"
-    },
-    "tv": {
-      "killed": false,
-      "reason": "",
-      "status": "soon",
-      "updated": "2026-11-26"
-    },
-    "kids": {
-      "killed": false,
-      "reason": "",
-      "status": "building",
-      "updated": "2026-11-26"
-    },
     "player_mobile": {
-      "killed": false,
+      "killed": true,
       "reason": "",
-      "updated": "2026-12-08",
+      "updated": "2026-12-09",
       "status": "ready"
     }
   },
-  "signature": "f0147300517a0932d7b6fbf8981161e1905a32de4c1a7f8834141d42858df49248fc31fe391f501b3025b043549db73ea2f885e2c30ce43f46d7ab66aa29a305"
+  "signature": "3112c6a2b719f83ddd87e9b92789fee9ca2ad4b8da372a72fdb76d2f6ac15f70916c1071de98d481a826568825ecbb20b7801150ac20e7ca196f84e17fa79409"
 }
