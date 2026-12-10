@@ -1,6 +1,6 @@
 {
-  "kill_switch": false,
+  "kill_switch": true,
   "reason": "",
-  "updated_at": "2026-12-09",
-  "signature": "4a0aca8ed671d44498272a537f3b6d9aae606f946592620f56ad2c3ad201604f34624e6f8a661f5d4329b3a0746f8be6723e0f53eab7bf045a59fabf4f157002"
+  "updated_at": "2026-12-10",
+  "signature": "03a773f0e876fda008fb7747f718ffa9f724cb38f28db967cd8ad1126b6344e373abda774d29e70304f938f1049841788a9a7083c0f1a602e17b7ccf1696fa08"
 }
