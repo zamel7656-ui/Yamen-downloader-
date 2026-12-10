@@ -45,9 +45,12 @@
   }
   .btn-wa { background: #25d366; color: #062b16; box-shadow: 0 0 20px rgba(37,211,102,.4); }
   .btn-mail { background: linear-gradient(135deg, #1e5bff, #38e1ff); color: #fff; box-shadow: 0 0 20px rgba(30,91,255,.45); }
+  .btn:disabled { opacity: .55; cursor: default; }
   .btn:active { transform: scale(.98); }
   .note { margin-top: 20px; font-size: 14px; line-height: 2; color: #a8cfbf; text-align: center; }
   .err { color: #ff9d9d; font-size: 15px; text-align: center; margin-top: 8px; min-height: 22px; }
+  .ok { color: #7be3a8; font-size: 16px; text-align: center; margin-top: 8px; min-height: 22px; }
+  .hidden { display: none; }
   .foot { text-align: center; margin-top: 22px; font-size: 13px; color: #5f7fa8; }
 </style>
 </head>
@@ -62,11 +65,13 @@
   <input id="device" type="text" placeholder="مثال: TV-ABC123" autocomplete="off">
 
   <label for="serial">السيريال (16 حرف)</label>
-  <input id="serial" type="text" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" maxlength="19">
+  <input id="serial" type="text" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" maxlength="23">
   <div class="err" id="err"></div>
+  <div class="ok hidden" id="ok"></div>
 
   <div class="ref">رقم المرجع: <b id="ref">—</b><br><span style="font-size:13px;color:#a8cfbf">اكتب رقم المرجع ده لو كلمت الدعم — بيه يعرف طلبك على طول.</span></div>
 
+  <button class="btn btn-mail" id="btn-send" type="button">إرسال الطلب</button>
   <a class="btn btn-wa" id="btn-wa" href="#">إرسال الطلب واتساب</a>
   <a class="btn btn-mail" id="btn-mail" href="#">إرسال الطلب بالإيميل</a>
 
@@ -77,6 +82,15 @@
 (function () {
   var WA = "201146367656";
   var EMAIL = "zamel7656@gmail.com";
+  /* v1.2.33 (§E): the player verifies the serial against the
+   * published records BEFORE anything is sent. serials.json lives
+   * in the same public repo (license/serials.json) and is keyed by
+   * the SHA-256 of the normalized serial — the same normalization
+   * + hash the player uses (license.js normalizeSerial /
+   * serialHash), so a serial the player accepts is a serial this
+   * page accepts. */
+  var SERIALS_URL = "https://raw.githubusercontent.com/zamel7656-ui/Yamen-downloader-/main/license/serials.json";
+  var WORKER_URL = "https://yamen-stats.zamel7656.workers.dev/activations/request";
   var PROGRAMS = {
     "TV": "YZ Player — الشاشات",
     "YP": "YZ Player — موبايل",
@@ -92,9 +106,29 @@
     var p = (device || "").split("-")[0].toUpperCase();
     return PROGRAMS[p] || "Yamen";
   }
+  /* Canonical serial: the panel form "YZ-" + 16 chars. The field
+   * holds 16 chars, but the user may paste the full "YZ-..." form
+   * (18 alnum) — the old code truncated that to 16 and silently
+   * dropped the last two characters (the exact typo that failed
+   * live: YZ-ECHZSYUEKC4BNV lost its "D2"). Dashes / spaces /
+   * underscores are dropped before the hash, exactly like the
+   * player's normalizeSerial; only the "YZ-" prefix dash stays. */
+  function canonicalSerial(v) {
+    var a = (v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (a.indexOf("YZ") === 0) a = a.slice(2);
+    if (a.length !== 16) return "";
+    return "YZ-" + a;
+  }
   function fmtSerial(v) {
-    var a = (v || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 16);
-    return a.replace(/(.{4})(?=.)/g, "$1-");
+    var c = canonicalSerial(v);
+    if (!c) {
+      var a = (v || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 16);
+      return a.replace(/(.{4})(?=.)/g, "$1-");
+    }
+    return "YZ-" + c.slice(3).replace(/(.{4})(?=.)/g, "$1-");
+  }
+  function serialAlnum(v) {
+    return (v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   }
   function refOf(device, serial) {
     var s = (device || "") + "|" + (serial || "") + "|" + new Date().toISOString().slice(0, 10);
@@ -102,16 +136,85 @@
     for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
     return "YAM-" + String(100000 + (h % 900000));
   }
+  function sha256Hex(str) {
+    /* WebCrypto (GitHub Pages is HTTPS). Unavailable (old browser /
+     * non-secure context) -> null, and the page falls back to the
+     * old behaviour instead of blocking a valid user. */
+    if (!window.crypto || !window.crypto.subtle || !window.crypto.subtle.digest) return Promise.resolve(null);
+    var data = new TextEncoder().encode(str);
+    return window.crypto.subtle.digest("SHA-256", data).then(function (buf) {
+      var bytes = new Uint8Array(buf), out = "";
+      for (var i = 0; i < bytes.length; i++) out += ("0" + bytes[i].toString(16)).slice(-2);
+      return out;
+    }).catch(function () { return null; });
+  }
+  var serialsCache = null, serialsPromise = null;
+  function loadSerials() {
+    if (serialsCache) return Promise.resolve(serialsCache);
+    if (serialsPromise) return serialsPromise;
+    serialsPromise = fetch(SERIALS_URL, { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (doc) {
+      serialsCache = (doc && doc.serials) || {};
+      return serialsCache;
+    }).catch(function () {
+      serialsPromise = null;
+      return null; /* unverifiable — caller falls back, never blocks */
+    });
+    return serialsPromise;
+  }
+  /* Verify the entered serial against the published records.
+   * Resolves {known, hash} — known true when the canonical hash
+   * (or, for a legacy plain-16 serial, the plain hash) is in
+   * serials.json; known false when the hash is genuinely absent;
+   * known null when verification could not run at all. */
+  function verifySerial(canonical) {
+    return loadSerials().then(function (serials) {
+      if (!serials) return { known: null, hash: "" };
+      return sha256Hex(canonical).then(function (hash) {
+        if (!hash) return { known: null, hash: "" };
+        if (serials[hash]) return { known: true, hash: hash };
+        var plain = canonical.slice(3);
+        return sha256Hex(plain).then(function (hash2) {
+          if (!hash2) return { known: null, hash: hash };
+          return { known: !!serials[hash2], hash: hash2 };
+        });
+      });
+    });
+  }
+  /* The attempt report (v1.2.33 §A): serial_hash only — the
+   * plaintext serial NEVER leaves this page to the worker. */
+  function sendAttemptReport(device, serialHash, ref) {
+    var body = {
+      device_id: device || "",
+      serial_hash: serialHash || "",
+      mac: "",
+      result: "valid",
+      timestamp: new Date().toISOString(),
+      ref: ref
+    };
+    return fetch(WORKER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) { return !!r.ok; }).catch(function () { return false; });
+  }
   var deviceEl = document.getElementById("device");
   var serialEl = document.getElementById("serial");
   var refEl = document.getElementById("ref");
   var errEl = document.getElementById("err");
+  var okEl = document.getElementById("ok");
   var titleEl = document.getElementById("title");
+  var sendBtn = document.getElementById("btn-send");
   var waBtn = document.getElementById("btn-wa");
   var mailBtn = document.getElementById("btn-mail");
   var programParam = q("program");
   deviceEl.value = q("device") || "";
   serialEl.value = fmtSerial(q("serial") || "");
+  function clearMsg() { errEl.textContent = ""; okEl.textContent = ""; okEl.classList.add("hidden"); }
+  function failMsg(msg) { okEl.textContent = ""; okEl.classList.add("hidden"); errEl.textContent = msg; }
+  function okMsg(msg) { errEl.textContent = ""; okEl.textContent = msg; okEl.classList.remove("hidden"); }
   function refresh() {
     var device = deviceEl.value.trim().toUpperCase();
     var serial = fmtSerial(serialEl.value);
@@ -119,24 +222,80 @@
     var prog = programOf(device, programParam);
     titleEl.textContent = "تفعيل " + prog;
     document.title = "تفعيل " + prog + " — Yamen Tech";
-    refEl.textContent = (device || serial) ? refOf(device, serial) : "—";
-    var msg = prog + " — طلب تفعيل\nالجهاز: " + (device || "—") + "\nالسيريال: " + (serial || "—") + "\nرقم المرجع: " + refEl.textContent;
+    var canonical = canonicalSerial(serialEl.value);
+    refEl.textContent = (device || canonical) ? refOf(device, canonical) : "—";
+    var msg = prog + " — طلب تفعيل\nالجهاز: " + (device || "—") + "\nالسيريال: " + (canonical || serial || "—") + "\nرقم المرجع: " + refEl.textContent;
     waBtn.href = "https://wa.me/" + WA + "?text=" + encodeURIComponent(msg);
     mailBtn.href = "mailto:" + EMAIL + "?subject=" + encodeURIComponent("طلب تفعيل — " + (device || prog)) + "&body=" + encodeURIComponent(msg);
   }
   serialEl.addEventListener("input", refresh);
   deviceEl.addEventListener("input", refresh);
-  function check(e) {
-    var serial = fmtSerial(serialEl.value);
-    if (serial.replace(/-/g, "").length !== 16) {
-      errEl.textContent = "السيريال لازم يكون 16 حرف — كمّل السيريال الأول.";
-      e.preventDefault();
-    } else {
-      errEl.textContent = "";
+  /* "إرسال الطلب": verify first, then POST the attempt report.
+   * Unknown serial -> immediate clear rejection, NO request sent
+   * (no WhatsApp, no worker report). POST ok -> "request received
+   * (ref YAM-…)". POST fails -> keep the WhatsApp/email buttons as
+   * fallback. Verification unavailable -> fall back to the old
+   * behaviour (WhatsApp/email) with an honest note. */
+  sendBtn.addEventListener("click", function () {
+    var device = deviceEl.value.trim().toUpperCase();
+    var canonical = canonicalSerial(serialEl.value);
+    clearMsg();
+    if (!device) { failMsg("اكتب كود الجهاز الأول."); return; }
+    if (!canonical) {
+      /* 16+ chars typed but no valid serial — the dropped-characters
+       * typo (e.g. YZEC-HZSY-UEKC-4BNV, missing its final "D2"):
+       * this is an INCORRECT serial, not an unfinished one. */
+      if (serialAlnum(serialEl.value).length >= 16) failMsg("السيريال غير صحيح — تأكد من السيريال كاملاً (16 حرف بعد YZ-) وحاول مرة أخرى.");
+      else failMsg("السيريال لازم يكون 16 حرف — كمّل السيريال الأول.");
+      return;
     }
+    sendBtn.disabled = true;
+    verifySerial(canonical).then(function (v) {
+      if (v.known === false) {
+        failMsg("السيريال غير صحيح — تأكد من السيريال كاملاً (16 حرف) وحاول مرة أخرى.");
+        sendBtn.disabled = false;
+        return;
+      }
+      var ref = refOf(device, canonical);
+      if (v.known === null) {
+        okMsg("تعذّر التحقق من السيريال تلقائياً — أرسل الطلب واتساب أو بالإيميل وسيتحقق الأدمن.");
+        sendBtn.disabled = false;
+        return;
+      }
+      sendAttemptReport(device, v.hash, ref).then(function (sent) {
+        if (sent) {
+          okMsg("تم استلام الطلب — رقم المرجع: " + ref + ". أول ما يفعّله الأدمن، جهازك هيتفعّل لوحده.");
+          sendBtn.textContent = "تم إرسال الطلب";
+        } else {
+          okMsg("تعذّر إرسال الطلب تلقائياً — أرسل عبر واتساب أو الإيميل.");
+          sendBtn.disabled = false;
+        }
+      });
+    });
+  });
+  /* WhatsApp / email: the same verification runs first — a bogus
+   * serial never becomes a WhatsApp request. Verification
+   * unavailable -> the old behaviour (the admin verifies). */
+  function guardedSend(e, open) {
+    var canonical = canonicalSerial(serialEl.value);
+    if (!canonical) {
+      if (serialAlnum(serialEl.value).length >= 16) errEl.textContent = "السيريال غير صحيح — تأكد من السيريال كاملاً (16 حرف بعد YZ-) وحاول مرة أخرى.";
+      else errEl.textContent = "السيريال لازم يكون 16 حرف — كمّل السيريال الأول.";
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    verifySerial(canonical).then(function (v) {
+      if (v.known === false) {
+        failMsg("السيريال غير صحيح — تأكد من السيريال كاملاً (16 حرف) وحاول مرة أخرى.");
+        return;
+      }
+      clearMsg();
+      open();
+    });
   }
-  waBtn.addEventListener("click", check);
-  mailBtn.addEventListener("click", check);
+  waBtn.addEventListener("click", function (e) { guardedSend(e, function () { window.open(waBtn.href, "_blank"); }); });
+  mailBtn.addEventListener("click", function (e) { guardedSend(e, function () { window.location.href = mailBtn.href; }); });
   refresh();
 })();
 </script>
