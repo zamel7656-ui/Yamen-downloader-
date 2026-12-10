@@ -1,11 +1,11 @@
 {
   "programs": {
     "player_mobile": {
-      "killed": false,
+      "killed": true,
       "reason": "",
-      "updated": "2026-12-09",
+      "updated": "2026-12-10",
       "status": "ready"
     }
   },
-  "signature": "8253fe7802c62576e98d84795641f16e197db54607a592da3b64a194cb9b43252009097db40d0e20253b91111c621ad188bafa6bce1dfc248b9db7a7b583eb09"
+  "signature": "ef35f9861db2faf0527901a20a8a6acadf65251a0e446ebd1bf1e1b2c548a3879be78b863aee3bc78e319d41bc85814aac012bead50a9cd80982b95440cc760f"
 }
