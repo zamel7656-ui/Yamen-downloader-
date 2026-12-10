@@ -1,9 +1,9 @@
 {
-  "enabled": false,
-  "until": null,
-  "message": "",
+  "enabled": true,
+  "until": "2026-12-10T20:14:41+00:00",
+  "message": "جاري الصيانة — نقوم حالياً بأعمال صيانة، وسنعود إليكم قريباً.",
   "image_url": "",
-  "updated": "2026-12-10T17:48:04+00:00",
+  "updated": "2026-12-10T19:14:41+00:00",
   "by": "admin",
-  "signature": "74e3549606c79487c8a77167a2e3eb0dc7d08ea0f4ab5b877e65339f4a68ba7aa2eb0c94b612081b398d9c52a20f456834b05ef5c8111a89a14ab1c8cf3a3808"
+  "signature": "7817fbf11b792a95dce97a1be62c24e9d1839262115f40dc29896f46bc4203def0730b4f263de457d315fd24de6fee01b94f21c5185168d5a230cb80a014cc06"
 }
