@@ -1,6 +1,6 @@
 {
-  "free_until": null,
-  "free_since": null,
+  "free_until": "2027-01-10",
+  "free_since": "2026-12-10",
   "renewable": true,
-  "signature": "df07560a3900142c4a761d546f9979aeb05e507102088eca5ca3519dfea412ce398328a2b08b747d00e8872fdb14fa5e82335ffa2d21c3eac654872cae90a603"
+  "signature": "ff3cb487be375bdec74a36f4d4f68815285b7cfd3aa45bd0894fff80ab260460460ec54d1b2989a486786a405d37254eca953ec2c80b7635683e2a63c8d41704"
 }
